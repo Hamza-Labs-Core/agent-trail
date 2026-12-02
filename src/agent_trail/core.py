@@ -24,7 +24,8 @@ REQUIRED_KEYS = {"schema", "kind", "title", "date", "session"}
 OPTIONAL_KEYS = {"pr", "issue", "prs", "corrects", "source", "agent"}
 SNAPSHOT_KEYS = {"schema", "tag", "up_to_commit", "built_from"}
 SNAPSHOT_SECTIONS = ["Keep doing", "Stop doing", "What we learned", "Open", "Missing events", "Index"]
-CITED_SECTIONS = {"Keep doing", "Stop doing", "What we learned", "Open"}
+LESSON_SECTIONS = ["Keep doing", "Stop doing", "What we learned", "Open"]
+CITED_SECTIONS = set(LESSON_SECTIONS)
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
@@ -711,7 +712,63 @@ def check(cfg: Config = DEFAULT, verify_git: bool = True) -> list[str]:
             errs.append(f"{cfg.current}: missing; it is a copy of {newest}")
         elif cur.read_text(encoding="utf-8") != snaps[newest]:
             errs.append(f"{cfg.current}: is not a copy of the newest snapshot, {newest}")
+        errs += check_budget(newest, snaps[newest], cfg)
     return errs
+
+
+# ---- size and compression -------------------------------------------------------------
+
+COMPRESS_HOW = (
+    "merge items that say the same thing (keep a citation or two each), cut each item to one or "
+    "two sentences, and drop what a newer event made untrue and Open items that are done"
+)
+
+
+def lesson_sizes(text: str, path: str = "snapshot") -> dict[str, int]:
+    """Characters in each of a snapshot's four lesson sections."""
+    doc = parse(path, text)
+    return {name: len(doc.sections.get(name, "")) for name in LESSON_SECTIONS}
+
+
+def check_budget(path: str, text: str, cfg: Config = DEFAULT) -> list[str]:
+    """The newest snapshot's lessons must fit snapshots.budget: every session reads them, so
+    they are compressed as the trail grows, not only carried forward. Older snapshots are
+    history and are not held to it."""
+    if not cfg.budget:
+        return []
+    try:
+        total = sum(lesson_sizes(text, path).values())
+    except TrailError:
+        return []  # check_snapshot reports the parse error
+    if total <= cfg.budget:
+        return []
+    return [
+        f"{path}: the lessons are {total} characters, over snapshots.budget ({cfg.budget}); "
+        f"compress them: {COMPRESS_HOW} (`trail size {path}` shows each section)"
+    ]
+
+
+def _section_span(text: str, name: str) -> tuple[int, int]:
+    """The start and end of `## name`'s body in text (after its heading line, up to the next
+    `## ` heading or the end)."""
+    m = re.search(rf"^## {re.escape(name)}[ \t]*\n", text, re.M)
+    if not m:
+        raise TrailError(f"no `## {name}` section")
+    nxt = re.compile(r"^## ", re.M).search(text, m.end())
+    return m.end(), (nxt.start() if nxt else len(text))
+
+
+def get_section(text: str, name: str) -> str:
+    start, end = _section_span(text, name)
+    return text[start:end].strip()
+
+
+def set_section(text: str, name: str, body: str) -> str:
+    """text with `## name`'s body replaced, keeping one blank line around it."""
+    start, end = _section_span(text, name)
+    gap = "\n" if end < len(text) else ""  # the blank line before the next heading
+    middle = f"\n{body.strip()}\n{gap}" if body.strip() else gap
+    return text[:start] + middle + text[end:]
 
 
 def tags(cfg: Config = DEFAULT) -> list[str]:
@@ -751,6 +808,16 @@ def skeleton(tag: str, cfg: Config = DEFAULT) -> str:
         old, _ = load_events(str(prev.meta["up_to_commit"]), cfg)
         seen = {e.stem for e in old}
         since = [e for e in events if e.stem not in seen]
+    carried = sum(len(prev.sections.get(n, "")) for n in LESSON_SECTIONS) if prev else 0
+    if not cfg.budget:
+        size = [f"     size: {carried} characters of lessons carried forward (no budget)"]
+    elif carried > cfg.budget:
+        size = [
+            f"     size: {carried} characters of lessons carried forward, OVER snapshots.budget ({cfg.budget}).",
+            f"     Compress them: {COMPRESS_HOW}.",
+        ]
+    else:
+        size = [f"     size: {carried} characters of lessons carried forward; snapshots.budget is {cfg.budget}"]
     head = [
         "---",
         "schema: 1",
@@ -763,6 +830,7 @@ def skeleton(tag: str, cfg: Config = DEFAULT) -> str:
         "",
         "<!-- Fold each new event below into the sections, citing it, then delete this comment.",
         *[f"     new: {e.path} ({e.title})" for e in since],
+        *size,
         "-->",
         "",
     ]

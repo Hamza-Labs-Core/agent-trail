@@ -12,16 +12,19 @@ The trail has three parts, all kept in the repository:
 - **Events** (`docs/trail/events/`): one Markdown file per piece of work, usually one per
   merged pull request. The session that did the work writes it.
 - **Snapshots** (`docs/trail/snapshots/vX.Y.Z.md`): the lessons so far, rebuilt at each tag
-  from the previous snapshot plus the events since. **`current.md`** is a copy of the newest
-  snapshot. A session reads it first.
+  from the previous snapshot plus the events since, deduplicated and compressed to a size
+  budget. **`current.md`** is a copy of the newest snapshot.
+- **Recall**: a session doesn't read the whole snapshot. It asks `trail recall "<topic>"` and
+  gets the dozen lessons that bear on its task, so the trail's size doesn't cost its context.
 - **Missing events**: every merged pull request with no event. Git computes this list, so a
   session that forgot to write an event shows up.
 
-This repository holds the tools that work on the trail:
+This repository holds the tools that work on the trail. The quick version, with install
+commands to copy, is at **https://hamza-labs-core.github.io/agent-trail/**.
 
 | Piece | What it does |
 | --- | --- |
-| **`trail` CLI** (Python package `agent-trail`) | `check`, `remind`, `missing`, `index`, `skeleton`, `unsnapshotted`, `init [--agent …]`, `is-trail-only`, `hook`. No runtime dependencies; Python 3.9+. |
+| **`trail` CLI** (Python package `agent-trail`) | `recall`, `check`, `remind`, `missing`, `index`, `skeleton`, `unsnapshotted`, `size`, `section`, `dupes`, `init [--agent …]`, `is-trail-only`, `hook`. No runtime dependencies; Python 3.9+. |
 | **Agent integrations** | Claude Code (a plugin), Codex (`AGENTS.md` and hooks), Cursor (a rule and hooks), and any agent that reads `AGENTS.md`. Each one asks the CLI the same question: `trail remind`, or `trail hook` with a per-agent adapter. |
 | **GitHub Action** (`Hamza-Labs-Core/agent-trail@v0`) | Runs `trail check` on pull requests. It can also comment on a merged pull request that has no event. |
 
@@ -33,14 +36,15 @@ was built (as "the Claude trail", Maktaba PRs #655 and #674). The formats are un
 There's no PyPI release yet (see [Releasing](#releasing)). Install from git:
 
 ```bash
-uv tool install git+https://github.com/Hamza-Labs-Core/agent-trail@v0.2.1   # puts `trail` on PATH
+uv tool install git+https://github.com/Hamza-Labs-Core/agent-trail@v0   # puts `trail` on PATH
 # or run it once
-uvx --from git+https://github.com/Hamza-Labs-Core/agent-trail@v0.2.1 trail check
+uvx --from git+https://github.com/Hamza-Labs-Core/agent-trail@v0 trail check
 # or with pip
-pip install git+https://github.com/Hamza-Labs-Core/agent-trail@v0.2.1
+pip install git+https://github.com/Hamza-Labs-Core/agent-trail@v0
 ```
 
-Once it's on PyPI: `uv tool install agent-trail`, or `uvx agent-trail check`. The command is
+`@v0` follows the newest 0.x release (the release moves it). To upgrade, run the install
+again with `--force`. Once it's on PyPI: `uv tool install agent-trail`, or `uvx agent-trail check`. The command is
 available as both `trail` and `agent-trail`.
 
 Then, in a repository:
@@ -50,6 +54,7 @@ trail init                        # .trail.toml, docs/trail/events/ and docs/tra
 trail init --agent codex          # plus the files for an agent (repeatable; see below)
 trail check                       # validate every event and snapshot
 trail remind                      # what's missing now: PRs with no event, tags with no snapshot
+trail recall "postgres migrations"  # the lessons that bear on a topic
 ```
 
 ## Agent integrations
@@ -109,9 +114,13 @@ The plugin adds:
 - **The `trail` skill**: when and how to read the trail, write events and build snapshots.
 - **Commands**:
   - `/trail:event [N]` writes the event for the current branch's pull request, or for PR N.
-  - `/trail:snapshot [vX.Y.Z]` builds every missing snapshot in one trail-only pull request.
-  - `/trail:read [topic]` loads `current.md` and the events added since it, and sums up what
-    bears on the topic.
+  - `/trail:snapshot [vX.Y.Z]` builds every missing snapshot in one trail-only pull request,
+    and compresses it to the budget.
+  - `/trail:read [topic]` recalls the lessons that bear on the topic (`trail recall`), and
+    sums them up.
+- **The `trail-compressor` agent**: compresses one section of a snapshot, or one chunk of it,
+  to a character target, or turns a batch of events into snapshot items. `/trail:snapshot`
+  starts several in parallel on a large trail, so no single context has to hold it.
 - **`trail`** on the Bash tool's PATH (the plugin's `bin/`, run with the machine's `python3`;
   nothing to install).
 - **The hook** (`trail hook --agent claude`). It finds `gh pr merge N` in the session's
@@ -158,10 +167,10 @@ there too.
 
 `trail init --agent agents` writes the trail block into `AGENTS.md`, which many agents read.
 The block covers:
-- reading `current.md` and the newer events at the start;
+- `trail recall` at the start, and whenever the work moves into a new area;
 - writing an event for each merged pull request;
 - running `trail check` before pushing and `trail remind` before finishing;
-- building snapshots after tags.
+- building snapshots after tags, and compressing them to the budget.
 
 The paths in the block come from `.trail.toml`. An agent with no hooks gets its reminder by
 running `trail remind` itself:
@@ -297,6 +306,49 @@ built_from: v0.3.81         # the previous snapshot, or full for a rebuild from 
 - Each snapshot carries the previous one forward, so a lesson keeps its citation until someone
   drops it on purpose. At each minor version, a rebuild from every event
   (`built_from: full`) keeps the summary from drifting.
+- The newest snapshot's four lesson sections must fit `snapshots.budget` (40,000 characters,
+  about 10k tokens, by default). `trail check` fails while they're over it; older snapshots
+  are history and aren't held to it.
+
+## Large trails: recall, compress, dedupe
+
+A trail grows by an event per pull request. Carried forward unchanged, the snapshot grows with
+it: one trail reached 921 events and a 444 KB `current.md` (about 110k tokens), which every
+session read before doing anything. Three things keep a large trail cheap.
+
+**Recall instead of reading.** `trail recall "<a few words>"` ranks the newest snapshot's
+items, plus the events added since it, against the words (BM25, so no model and no service),
+and prints the best dozen with their citations. On that trail, one query returned 2.7 KB in
+0.3 seconds. The markdown in git stays the store: it's reviewable, it merges, and CI checks
+it. The index is built on each query, so it's never stale, and nothing binary is committed.
+
+```bash
+trail recall                               # what the lessons cover, by section and group
+trail recall "update rehearsal postgres"   # the lessons that bear on it, best first
+trail recall --all "help topic arabic"     # every event, not only the summary
+```
+
+**Compress to a budget.** When a snapshot is over `snapshots.budget`, the session building it
+compresses it to about three quarters of the budget:
+- merge items that say the same thing, keeping a citation or two;
+- generalize several specific items into the rule and its best example;
+- cut each item to one or two concrete sentences;
+- drop what a newer event made untrue, and Open items that are done.
+
+Nothing is lost: the events keep everything, and `trail recall --all` still finds a dropped
+lesson.
+- `trail size [file]` shows each section against the budget.
+- `trail section <file> "<name>" [--set part.md]` reads or replaces one section, so the
+  sections can be compressed separately or in parallel.
+- In Claude Code, `/trail:snapshot` gives each section, or each chunk of a large one, to a
+  `trail-compressor` agent.
+- For a rebuild from hundreds of events, it gives each batch of about 30 events to an agent,
+  then merges and compresses the results.
+
+**Find the duplicates.** `trail dupes [file]` groups the items that share most of their words,
+across sections too: a Keep doing that mirrors a Stop doing, or the same rule learned in three
+pull requests. They are the first things to merge. It finds only duplicates worded alike; the
+agent finds the rest.
 
 ## Building snapshots
 
@@ -307,9 +359,11 @@ the Action and the CLI only check. Any agent can build a snapshot with the same 
    first snapshot exists, it lists only the newest tag.
 2. For each tag, run `trail skeleton --tag <tag> > docs/trail/snapshots/<tag>.md`.
 3. Fold the new events into the four sections, with their citations.
-4. Copy the newest snapshot to `current.md`.
-5. Run `trail check`.
-6. Merge it all as one trail-only pull request.
+4. If `trail size` says the lessons are over the budget, compress them (see
+   [Large trails](#large-trails-recall-compress-dedupe)).
+5. Copy the newest snapshot to `current.md`.
+6. Run `trail check`.
+7. Merge it all as one trail-only pull request.
 
 In Claude Code, `/trail:snapshot` does all of this. You can also run it as a scheduled
 session, for example an hourly routine.
@@ -339,6 +393,10 @@ keep that list equal to `trail_only.paths`. Maktaba's CI tests check this.
 | `trail index [--ref R]` | Print the Index table. |
 | `trail skeleton --tag vX.Y.Z` | Print a new snapshot to finish: the last snapshot's sections carried forward, the new events listed in a comment, and the computed tables. |
 | `trail unsnapshotted` | The tags with no snapshot yet. |
+| `trail recall [WORDS] [--limit N] [--all]` | The lessons that bear on WORDS, best first: the current snapshot's items and the events since it (`--all`: every event). With no words, what the lessons cover. |
+| `trail size [FILE]` | Each lesson section's size in characters, against `snapshots.budget`. Exits 1 when over. FILE defaults to the current snapshot. |
+| `trail section FILE NAME [--set PART]` | Print one section of a snapshot, or replace its body with PART's text (`-` for stdin). |
+| `trail dupes [FILE] [--threshold T]` | Groups of a snapshot's items that share at least T (default 0.2) of their words. |
 | `trail is-trail-only RANGE` | Exit 0 when `A..B`, or a single commit (compared with its first parent), changes only trail paths. Exit 1 when it changes anything else. |
 | `trail hook --agent claude\|codex\|cursor` | An agent's session hook. It reads the hook's JSON on stdin and always exits 0. |
 
@@ -370,6 +428,7 @@ missing_after = 0    # pull requests up to this number are never listed as Missi
 
 [snapshots]
 tag_prefix = "v"     # a snapshot per <prefix>X.Y.Z tag
+budget = 40000       # characters in the newest snapshot's four lesson sections; 0: no limit
 
 [checks]
 default_secrets = true   # refuse tokens, keys, passwords and URLs with passwords

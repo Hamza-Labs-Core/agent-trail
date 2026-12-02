@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent-trail</title>
+<meta name="description" content="The agent trail: a repository's record of what coding-agent sessions learned, so the next session starts from it. A CLI, a Claude Code plugin, Codex and Cursor hooks, and a GitHub Action.">
+<style>
+  :root {
+    --bg: #fbfaf7;
+    --fg: #1d1c1a;
+    --muted: #5f5c55;
+    --line: #e3e0d8;
+    --code-bg: #f1efe9;
+    --accent: #2f6b4f;
+    --accent-fg: #ffffff;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #151614;
+      --fg: #e9e7e1;
+      --muted: #a29f97;
+      --line: #2e302c;
+      --code-bg: #1f211e;
+      --accent: #7cc4a0;
+      --accent-fg: #10140f;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font: 16px/1.6 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 760px; margin: 0 auto; padding: 48px 16px 64px; }
+  h1 { font-size: 2rem; line-height: 1.2; margin: 0 0 12px; letter-spacing: -0.01em; }
+  h2 { font-size: 1.3rem; margin: 48px 0 12px; padding-top: 16px; border-top: 1px solid var(--line); }
+  h3 { font-size: 1rem; margin: 24px 0 8px; }
+  p { margin: 0 0 12px; }
+  .lede { font-size: 1.1rem; color: var(--fg); }
+  .muted { color: var(--muted); }
+  a { color: var(--accent); }
+  nav { display: flex; flex-wrap: wrap; gap: 8px 16px; margin: 20px 0 0; font-size: 0.95rem; }
+  code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.88rem; }
+  :not(pre) > code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; overflow-wrap: anywhere; }
+  .block { position: relative; margin: 8px 0 16px; }
+  pre {
+    margin: 0;
+    background: var(--code-bg);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 12px 14px;
+    padding-right: 72px;
+    overflow-x: auto;
+    line-height: 1.5;
+  }
+  .copy {
+    position: absolute; top: 8px; right: 8px;
+    font: 600 0.75rem/1 ui-sans-serif, system-ui, sans-serif;
+    padding: 6px 9px; border-radius: 6px; cursor: pointer;
+    border: 1px solid var(--line); background: var(--bg); color: var(--fg);
+  }
+  .copy:hover { border-color: var(--accent); }
+  .copy.done { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+  .c { color: var(--muted); }
+  ul { padding-left: 20px; margin: 0 0 12px; }
+  li { margin: 4px 0; }
+  .table { overflow-x: auto; margin: 8px 0 16px; }
+  table { border-collapse: collapse; width: 100%; font-size: 0.93rem; }
+  th, td { text-align: left; vertical-align: top; padding: 8px 10px 8px 0; border-bottom: 1px solid var(--line); }
+  td:first-child { white-space: nowrap; }
+  footer { margin-top: 48px; font-size: 0.9rem; color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1>agent-trail</h1>
+  <p class="lede">The agent trail is a repository's record of what coding-agent sessions learned while working on it, so the next session starts from that record instead of from nothing. Claude Code, Codex, Cursor or any other agent can read and write it.</p>
+  <p class="muted">It isn't a changelog or a list of pull requests (git has those). It keeps what only the session saw: the approach that failed, the root cause found after the wrong guesses, the gotcha that cost an hour.</p>
+  <nav>
+    <a href="#install">Install</a>
+    <a href="#quick-start">Quick start</a>
+    <a href="#large-trails">Large trails</a>
+    <a href="#commands">Commands</a>
+    <a href="https://github.com/Hamza-Labs-Core/agent-trail">GitHub</a>
+  </nav>
+
+  <h2>What's in a trail</h2>
+  <ul>
+    <li><strong>Events</strong> (<code>docs/trail/events/</code>): one Markdown file per piece of work, usually one per merged pull request, written by the session that did it.</li>
+    <li><strong>Snapshots</strong> (<code>docs/trail/snapshots/vX.Y.Z.md</code>): the lessons so far, rebuilt at each tag from the previous snapshot plus the events since. <code>current.md</code> is a copy of the newest one.</li>
+    <li><strong>Missing events</strong>: every merged pull request that has no event. Git computes this list, so a session that forgot to write its event shows up.</li>
+  </ul>
+  <p>Everything lives in the repository. Nothing in this project runs a model: the CLI and the Action only check, and a session does the writing.</p>
+
+  <h2 id="install">Install</h2>
+
+  <h3>The <code>trail</code> CLI</h3>
+  <p>Python 3.9+, no runtime dependencies. There's no PyPI release yet, so install from git:</p>
+  <div class="block"><pre><code>uv tool install git+https://github.com/Hamza-Labs-Core/agent-trail@v0</code></pre></div>
+  <p class="muted">Or run it once without installing, or use pip:</p>
+  <div class="block"><pre><code>uvx --from git+https://github.com/Hamza-Labs-Core/agent-trail@v0 trail check</code></pre></div>
+  <div class="block"><pre><code>pip install git+https://github.com/Hamza-Labs-Core/agent-trail@v0</code></pre></div>
+
+  <h3>Claude Code plugin</h3>
+  <p>In a Claude Code session:</p>
+  <div class="block"><pre><code>/plugin marketplace add Hamza-Labs-Core/agent-trail
+/plugin install trail@agent-trail</code></pre></div>
+  <p>The plugin adds the <code>trail</code> skill, the <code>/trail:event</code>, <code>/trail:snapshot</code> and <code>/trail:read</code> commands, <code>trail</code> on the Bash tool's PATH, and a hook that reminds a session when it merged a pull request without writing its event.</p>
+
+  <h3>Any agent: <code>trail init --agent</code></h3>
+  <p>Writes each agent's files into the repository, merging into what's already there:</p>
+  <div class="block"><pre><code>trail init --agent claude   <span class="c"># .claude/settings.json: the marketplace and plugin</span>
+trail init --agent codex    <span class="c"># AGENTS.md block and .codex/hooks.json</span>
+trail init --agent cursor   <span class="c"># .cursor/rules/trail.mdc and .cursor/hooks.json</span>
+trail init --agent agents   <span class="c"># AGENTS.md block, for any agent that reads it</span></code></pre></div>
+
+  <h3>GitHub Action</h3>
+  <p>Runs <code>trail check</code> on pull requests, with the runner's own Python and nothing installed:</p>
+  <div class="block"><pre><code>- uses: actions/checkout@v6
+  with:
+    fetch-depth: 0  # snapshots and Missing read history and tags
+- uses: Hamza-Labs-Core/agent-trail@v0</code></pre></div>
+  <p class="muted">It can also comment on a merged pull request that has no event (<code>comment-missing: true</code>). See <a href="https://github.com/Hamza-Labs-Core/agent-trail#the-github-action">the Action's inputs</a>.</p>
+
+  <h2 id="quick-start">Quick start</h2>
+  <div class="block"><pre><code>trail init     <span class="c"># .trail.toml, docs/trail/events/ and docs/trail/snapshots/</span>
+trail check    <span class="c"># validate every event and snapshot</span>
+trail remind   <span class="c"># what's missing now: PRs with no event, tags with no snapshot</span></code></pre></div>
+  <p>Then, for each pull request you merge, the session writes its event in that pull request (<code>docs/trail/events/0634-slug.md</code>). After each <code>vX.Y.Z</code> tag, a session builds the snapshot (<code>/trail:snapshot</code> in Claude Code). See <a href="https://github.com/Hamza-Labs-Core/agent-trail#the-formats">the formats</a> and <a href="https://github.com/Hamza-Labs-Core/agent-trail#building-snapshots">building snapshots</a>.</p>
+
+  <h2 id="large-trails">Large trails</h2>
+  <p>A trail with hundreds of events grows a snapshot no session should read whole. Four tools keep it small and out of the context:</p>
+  <ul>
+    <li><strong><code>trail recall "&lt;topic&gt;"</code></strong>: sessions query the lessons instead of reading the whole snapshot. It ranks the current snapshot's items and the events since it, and prints only the best matches with their citations. On a real 921-event trail, one query returns about 2.7&nbsp;KB instead of 444&nbsp;KB. Add <code>--all</code> to search every event.</li>
+    <li><strong><code>snapshots.budget</code></strong> in <code>.trail.toml</code> caps the newest snapshot's lessons (40000 characters by default). <code>trail check</code> fails while it's over, and <code>trail size</code> shows each section.</li>
+    <li><strong><code>trail dupes</code></strong> groups snapshot items that say nearly the same thing, so they're merged first.</li>
+    <li><strong><code>trail-compressor</code> agents</strong>: <code>/trail:snapshot</code> fans compression out to these, one per section (or per chunk, or per batch of events), and puts each result back with <code>trail section</code>.</li>
+  </ul>
+  <div class="block"><pre><code>trail recall                                <span class="c"># what the lessons cover</span>
+trail recall "postgres migration rehearsal" <span class="c"># the lessons that bear on it</span>
+trail size                                  <span class="c"># lesson sizes against the budget</span>
+trail dupes                                 <span class="c"># near-duplicate items to merge</span></code></pre></div>
+
+  <h2 id="commands">Commands</h2>
+  <div class="table">
+  <table>
+    <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+    <tbody>
+      <tr><td><code>init [--agent A]</code></td><td>Write <code>.trail.toml</code> and the folders, plus an agent's files.</td></tr>
+      <tr><td><code>check</code></td><td>Validate every event and snapshot. CI runs this.</td></tr>
+      <tr><td><code>remind</code></td><td>Merged PRs with no event, and tags with no snapshot.</td></tr>
+      <tr><td><code>recall [QUERY]</code></td><td>The lessons that bear on a topic, best first.</td></tr>
+      <tr><td><code>missing</code></td><td>Merged PRs with no event (the snapshot's Missing events).</td></tr>
+      <tr><td><code>index</code></td><td>Print the Index table of events.</td></tr>
+      <tr><td><code>skeleton --tag vX.Y.Z</code></td><td>Print a new snapshot to finish.</td></tr>
+      <tr><td><code>unsnapshotted</code></td><td>The tags with no snapshot yet.</td></tr>
+      <tr><td><code>size [PATH]</code></td><td>A snapshot's lesson sizes against <code>snapshots.budget</code>.</td></tr>
+      <tr><td><code>dupes [PATH]</code></td><td>A snapshot's items that say nearly the same thing.</td></tr>
+      <tr><td><code>section PATH NAME</code></td><td>Print one section of a snapshot, or replace it with <code>--set FILE</code>.</td></tr>
+      <tr><td><code>is-trail-only RANGE</code></td><td>Exit 0 when a range changes only trail paths, for tag automation.</td></tr>
+      <tr><td><code>hook --agent A</code></td><td>An agent's session hook. Always exits 0.</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p class="muted">Full reference: <a href="https://github.com/Hamza-Labs-Core/agent-trail#commands">commands</a>, <a href="https://github.com/Hamza-Labs-Core/agent-trail#configuration">configuration</a>, <a href="https://github.com/Hamza-Labs-Core/agent-trail#agent-integrations">agent integrations</a>.</p>
+
+  <footer>
+    <a href="https://github.com/Hamza-Labs-Core/agent-trail">Hamza-Labs-Core/agent-trail</a> · MIT license · by Hamza Labs
+  </footer>
+</main>
+<script>
+  document.querySelectorAll(".block").forEach(function (block) {
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "copy";
+    btn.textContent = "Copy";
+    btn.setAttribute("aria-label", "Copy to clipboard");
+    btn.addEventListener("click", function () {
+      // copy the command without its trailing # comments
+      var text = block.querySelector("code").innerText
+        .split("\n")
+        .map(function (line) { return line.replace(/\s+#\s.*$/, ""); })
+        .join("\n");
+      var done = function () {
+        btn.textContent = "Copied";
+        btn.classList.add("done");
+        setTimeout(function () { btn.textContent = "Copy"; btn.classList.remove("done"); }, 1500);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done, function () {});
+      }
+    });
+    block.appendChild(btn);
+  });
+</script>
+</body>
+</html>
