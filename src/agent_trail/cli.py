@@ -9,6 +9,17 @@ Commands:
     skeleton --tag vX.Y.Z     print a new snapshot: the last snapshot's lessons carried
                               forward, the events since it to fold in, the computed tables
     unsnapshotted             print the tags that have no snapshot yet, oldest first
+    recall [QUERY] [--limit N] [--all]
+                              the lessons that bear on QUERY, best first: the current
+                              snapshot's items and the events since it (--all: every
+                              event); with no query, what the lessons cover
+    dupes [PATH] [--threshold T]
+                              groups of a snapshot's items that say nearly the same thing
+    size [PATH]               the characters in each lesson section of a snapshot (default:
+                              the current one) against snapshots.budget; exit 1 when over
+    section PATH NAME [--set FILE]
+                              print one section of a snapshot, or replace its body with
+                              FILE's text (- for stdin), so a section can be compressed alone
     init [--agent A ...]      write .trail.toml and the trail's folders; with --agent, the
                               files that make an agent follow the trail (claude, codex,
                               cursor, agents: a generic AGENTS.md block)
@@ -32,7 +43,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import __version__, core, hook, integrations
+from . import __version__, core, hook, integrations, recall
 from . import config as config_mod
 from . import remind as remind_mod
 from .config import CONFIG_NAME, Config, ConfigError
@@ -67,6 +78,40 @@ def cmd_init(cfg: Config, force: bool, agents: list[str]) -> int:
     return 0
 
 
+def cmd_size(cfg: Config, path: str | None) -> int:
+    rel = path or cfg.current
+    p = Path(rel) if Path(rel).is_absolute() else cfg.root / rel
+    if not p.is_file():
+        raise TrailError(f"{rel}: no such snapshot")
+    text = p.read_text(encoding="utf-8")
+    sizes = core.lesson_sizes(text, rel)
+    total = sum(sizes.values())
+    for name, n in sizes.items():
+        print(f"{name:<16} {n:>8}")
+    over = bool(cfg.budget) and total > cfg.budget
+    budget = f" of {cfg.budget} (snapshots.budget)" if cfg.budget else " (no budget)"
+    print(f"{'lessons':<16} {total:>8}{budget}{f', over by {total - cfg.budget}' if over else ''}")
+    for name in ("Missing events", "Index"):
+        try:
+            print(f"{name:<16} {len(core.get_section(text, name)):>8}  (computed; not counted)")
+        except TrailError:
+            pass
+    return 1 if over else 0
+
+
+def cmd_section(cfg: Config, path: str, name: str, new: str | None) -> int:
+    p = Path(path) if Path(path).is_absolute() else cfg.root / path
+    if not p.is_file():
+        raise TrailError(f"{path}: no such file")
+    text = p.read_text(encoding="utf-8")
+    if new is None:
+        print(core.get_section(text, name))
+        return 0
+    body = sys.stdin.read() if new == "-" else Path(new).read_text(encoding="utf-8")
+    p.write_text(core.set_section(text, name, body), encoding="utf-8")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="trail", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action="version", version=f"agent-trail {__version__}")
@@ -82,6 +127,19 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("skeleton", help="print a new snapshot to finish")
     s.add_argument("--tag", required=True)
     sub.add_parser("unsnapshotted", help="tags with no snapshot yet")
+    q = sub.add_parser("recall", help="the lessons that bear on a topic, best first")
+    q.add_argument("query", nargs="*", help="a few words about the task")
+    q.add_argument("--limit", type=int, default=12)
+    q.add_argument("--all", action="store_true", help="search every event, not only those since the snapshot")
+    d = sub.add_parser("dupes", help="a snapshot's items that say nearly the same thing")
+    d.add_argument("path", nargs="?", help="the snapshot (default: the current one)")
+    d.add_argument("--threshold", type=float, default=0.2, help="the share of words two items must have in common (0 to 1)")
+    z = sub.add_parser("size", help="a snapshot's lesson sizes against snapshots.budget")
+    z.add_argument("path", nargs="?", help="the snapshot (default: the current one)")
+    x = sub.add_parser("section", help="print or replace one section of a snapshot")
+    x.add_argument("path")
+    x.add_argument("name", help='the section, e.g. "What we learned"')
+    x.add_argument("--set", dest="new", metavar="FILE", help="replace its body with FILE's text (- for stdin)")
     n = sub.add_parser("init", help="write .trail.toml, the folders, and an agent's files")
     n.add_argument("--force", action="store_true", help="overwrite .trail.toml")
     n.add_argument("--agent", action="append", default=[], choices=integrations.AGENTS, help="repeatable")
@@ -134,6 +192,18 @@ def main(argv: list[str] | None = None) -> int:
             print(core.index_table(events))
         elif a.cmd == "skeleton":
             print(core.skeleton(a.tag, cfg))
+        elif a.cmd == "recall":
+            print(recall.recall(cfg, " ".join(a.query), a.limit, a.all))
+        elif a.cmd == "dupes":
+            rel = a.path or cfg.current
+            p = Path(rel) if Path(rel).is_absolute() else cfg.root / rel
+            if not p.is_file():
+                raise TrailError(f"{rel}: no such snapshot")
+            print(recall.dupes_report(rel, p.read_text(encoding="utf-8"), a.threshold))
+        elif a.cmd == "size":
+            return cmd_size(cfg, a.path)
+        elif a.cmd == "section":
+            return cmd_section(cfg, a.path, a.name, a.new)
         elif a.cmd == "unsnapshotted":
             for tag in core.tags_without_snapshot(cfg):
                 print(tag)

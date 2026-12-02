@@ -39,6 +39,7 @@ class Config:
     missing_after: int = 0  # pull requests up to this number are never Missing
     # [snapshots]
     tag_prefix: str = "v"  # snapshots are named <prefix>X.Y.Z.md, one per such tag
+    budget: int = 40000  # characters in the newest snapshot's lessons (~10k tokens); 0: no limit
     # [checks]
     default_secrets: bool = True
     extra_secrets: tuple[str, ...] = ()
@@ -115,7 +116,7 @@ _SCHEMA: dict[str, dict[str, type]] = {
     "paths": {"events": str, "snapshots": str, "current": str, "legacy": str},
     "git": {"remote": str, "main_branch": str},
     "events": {"pr_digits": int, "issue_prefix": str, "day_prefix": str, "missing_after": int},
-    "snapshots": {"tag_prefix": str},
+    "snapshots": {"tag_prefix": str, "budget": int},
     "checks": {"default_secrets": bool, "extra_secrets": list, "owner_quotes": bool},
     "trail_only": {"paths": list},
 }
@@ -177,6 +178,8 @@ def _validate(cfg: Config) -> None:
         raise ConfigError(f"{CONFIG_NAME}: events.pr_digits must be 1 to 9")
     if cfg.missing_after < 0:
         raise ConfigError(f"{CONFIG_NAME}: events.missing_after must be 0 or more")
+    if cfg.budget < 0:
+        raise ConfigError(f"{CONFIG_NAME}: snapshots.budget must be 0 (no limit) or more")
     if not re.fullmatch(r"[A-Za-z0-9_.-]*", cfg.tag_prefix):
         raise ConfigError(f"{CONFIG_NAME}: snapshots.tag_prefix must be letters, digits, ., _ or -")
     for rx in cfg.extra_secrets:
@@ -216,6 +219,9 @@ missing_after = 0    # pull requests up to this number are never listed as Missi
 
 [snapshots]
 tag_prefix = "v"     # a snapshot per <prefix>X.Y.Z tag
+budget = 40000       # characters in the newest snapshot's four lesson sections (about 10k
+                     # tokens, read by every session); over it, `trail check` fails until a
+                     # session compresses them. 0: no limit
 
 [checks]
 default_secrets = true   # refuse tokens, keys, passwords and URLs with passwords

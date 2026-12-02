@@ -58,6 +58,14 @@ def test_each_command_has_a_description(name: str) -> None:
     assert text.startswith("---\n") and re.search(r"^description: .+", text, re.M)
 
 
+def test_the_compressor_agent_has_its_front_matter_and_names_the_tools_it_uses() -> None:
+    text = (ROOT / "agents" / "trail-compressor.md").read_text(encoding="utf-8")
+    assert re.search(r"^name: trail-compressor$", text, re.M) and re.search(r"^description: .+", text, re.M)
+    assert "trail dupes" in text and "trail section" in text
+    # /trail:snapshot fans out to it by this name
+    assert "trail-compressor" in (ROOT / "commands" / "snapshot.md").read_text(encoding="utf-8")
+
+
 def test_the_skill_has_its_front_matter() -> None:
     text = (ROOT / "skills" / "trail" / "SKILL.md").read_text(encoding="utf-8")
     assert re.search(r"^name: trail$", text, re.M) and re.search(r"^description: .+", text, re.M)

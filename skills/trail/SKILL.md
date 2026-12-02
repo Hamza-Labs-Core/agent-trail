@@ -1,6 +1,6 @@
 ---
 name: trail
-description: The agent trail, a repository's record of what coding-agent sessions learned. Use it at the start of every session in a repository with a .trail.toml (read the current snapshot), whenever a pull request is about to merge or has merged (write its event), when the trail hook says a merged PR has no event, before a session ends or compacts, and after a v* tag (build the snapshot). It covers the events and snapshots folders and the `trail` command.
+description: The agent trail, a repository's record of what coding-agent sessions learned. Use it at the start of every session in a repository with a .trail.toml and whenever work moves into a new area (`trail recall <topic>` for the lessons that bear on it), whenever a pull request is about to merge or has merged (write its event), when the trail hook says a merged PR has no event, before a session ends or compacts, and after a v* tag (build the snapshot). It covers the events and snapshots folders and the `trail` command.
 ---
 
 # The agent trail
@@ -20,23 +20,62 @@ when it changes them:
 | current snapshot | `docs/trail/current.md` |
 | event names | `NNNN-slug.md` (PR, zero-padded to `events.pr_digits`), `iNNNN-slug.md` (issue), `dYYYYMMDD-slug.md` (day) |
 
-The plugin puts `trail` on the PATH. Without the plugin, run
-`uvx --from git+https://github.com/Hamza-Labs-Core/agent-trail trail …`.
+## 0. Setup
 
-## 1. At session start: read
-
-`/trail:read` does this. By hand:
+**The `trail` command.** In Claude Code, this plugin puts `trail` on the Bash tool's PATH; it
+runs with the machine's `python3` (3.9 or later), with nothing to install. Without the plugin:
 
 ```bash
-cat docs/trail/current.md
-git fetch -q origin main
-git diff --name-only --diff-filter=A "$(sed -n 's/^up_to_commit: //p' docs/trail/current.md)" origin/main -- docs/trail/events
+uv tool install git+https://github.com/Hamza-Labs-Core/agent-trail@v0     # puts `trail` on PATH
+uvx --from git+https://github.com/Hamza-Labs-Core/agent-trail@v0 trail check   # or run it once
+pip install git+https://github.com/Hamza-Labs-Core/agent-trail@v0         # or with pip
 ```
 
-Read those files too: the snapshot doesn't have them yet. Before the first snapshot exists,
-`trail index` lists every event; read the ones that touch your task. If `.trail.toml` names a
-`legacy` file (a frozen trail from before the events), search it with `grep -n` when a topic
-needs history. Don't read the whole file.
+`@v0` follows the newest 0.x release. There's no PyPI release yet.
+
+**An old `trail`.** `trail --version` prints the version. If `trail recall`, `trail size`,
+`trail section` or `trail dupes` is an unknown command, the installed copy predates them:
+- `uv tool install --force git+https://github.com/Hamza-Labs-Core/agent-trail@v0`;
+- in Claude Code, `/plugin update trail@agent-trail`.
+
+**A repository with no trail.** When there's no `.trail.toml`, the trail isn't set up there,
+and the hooks do nothing. Set it up only when the user asks:
+
+```bash
+trail init                       # .trail.toml, the events and snapshots folders
+trail init --agent claude        # .claude/settings.json: this plugin for everyone in the repo
+trail init --agent codex         # AGENTS.md block and .codex/hooks.json
+trail init --agent cursor        # .cursor/rules/trail.mdc and .cursor/hooks.json
+trail init --agent agents        # AGENTS.md block, for any other agent
+```
+
+For a pull-request check in CI, add the `Hamza-Labs-Core/agent-trail@v0` Action, with
+`actions/checkout` at `fetch-depth: 0`. The repository's README has the setup:
+https://github.com/Hamza-Labs-Core/agent-trail#the-github-action
+
+## 1. At session start: recall, don't read it all
+
+`/trail:read <topic>` does this. Don't read the whole snapshot: on a large trail it costs
+every session tens of thousands of tokens, whatever the task. Ask the trail about the task
+instead:
+
+```bash
+trail recall                                   # what the lessons cover, by section and group
+trail recall "postgres migration rehearsal"    # the dozen lessons that bear on it, best first
+trail recall --all "help topic arabic"         # search every event, not only the summary
+```
+
+`trail recall` ranks the current snapshot's items, plus the events added since it, against
+your words, and prints only the best matches with their citations. Run it on an up-to-date
+branch, since it reads the events in the working tree. Run it again whenever the work moves
+into a new area: before touching migrations, CI, a release, a platform. A citation such as
+`#634` leads to `events/0634-*.md` when you need the whole story.
+
+Read the snapshot whole (`sed -n '/^## Index/q;p' docs/trail/current.md`, which leaves out
+the Index) only when you're building a snapshot. Before the first snapshot exists,
+`trail recall` searches every event. If `.trail.toml` names a `legacy` file (a frozen trail
+from before the events), search it with `grep -n` when a topic needs history. Don't read the
+whole file.
 
 ## 2. For each pull request you merge: write its event
 
@@ -123,6 +162,31 @@ Then:
 At a minor version (v0.4.0, v0.5.0 …), rebuild from every event instead (`built_from: full`):
 read all the events and write the sections fresh, so the summary doesn't drift. If a tag was
 skipped, the next snapshot covers every event since the last one.
+
+### Compress to the budget
+
+Every session reads the newest snapshot, so its four lesson sections must fit
+`snapshots.budget`. The default is 40000 characters, about 10k tokens. Carrying every lesson
+forward would grow the snapshot without limit: a trail with 900 events reached 330,000
+characters. `trail check` fails while the newest snapshot is over the budget. The skeleton's
+comment gives the size it carried forward, and `trail size <file>` shows each section.
+
+When the snapshot is over the budget, compress it to about three quarters of the budget.
+Start with `trail dupes <file>`, which groups the items that share most of their words: they
+are the first to merge. Then:
+- merge items that say the same thing, keeping one to three citations: the first event and
+  the newest;
+- generalize several specific items into the rule and its best example;
+- cut each item to one or two concrete sentences (names, commands, numbers, the cause);
+- drop what a newer event made untrue, Open items that are done, and anything the code or its
+  docs already make plain.
+
+Dropping is safe: the events stay, and `grep` finds a dropped lesson in them.
+
+With a large snapshot, or hundreds of events to fold or rebuild from, don't read it all in one
+context. `/trail:snapshot` fans the work out to `trail-compressor` agents, one per section (or
+per chunk of a large one, or per batch of about 30 events), and puts each result back with
+`trail section <file> "<name>" --set <out>`.
 
 A session builds snapshots, never a model in CI. Trail-only commits are never tagged
 (`trail is-trail-only` tells tag automation which commits those are).
