@@ -51,8 +51,7 @@ from .core import TrailError
 
 
 def _cfg(a: argparse.Namespace) -> Config:
-    root = Path(a.root).resolve() if a.root else config_mod.find_root()
-    return config_mod.load(root)
+    return config_mod.load(config_mod.resolve_root(a.root))
 
 
 def cmd_init(cfg: Config, force: bool, agents: list[str]) -> int:

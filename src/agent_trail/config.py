@@ -148,6 +148,20 @@ def find_root(start: Path | None = None) -> Path:
     return start
 
 
+def resolve_root(explicit_root: str | Path | None, cwd: Path | None = None) -> Path:
+    """Resolve the repository root the same way for both the CLI and hooks.
+
+    An explicit `--root` is used literally (resolved against `cwd` if relative) without walking
+    upward; otherwise walks up from `cwd` via `find_root()`.
+    """
+    if explicit_root is not None:
+        p = Path(explicit_root)
+        if not p.is_absolute() and cwd is not None:
+            p = cwd / p
+        return p.resolve()
+    return find_root(cwd)
+
+
 def parse(text: str, root: Path, found: bool = True) -> Config:
     try:
         raw = loads(text)

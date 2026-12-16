@@ -197,35 +197,62 @@ def _session_file(repo: Path, session: str, deadline: float | None = None) -> Pa
 
 
 def _pending_cwd_file(session: str, call_id: str) -> Path:
-    return STATE_DIR / "pending_cwd" / f"{_key(session, call_id)}.txt"
+    return STATE_DIR / "pending_cwd" / f"{_key(session, call_id)}.json"
 
 
-def record_pending_cwd(session: str, call_id: str, cwd: Path) -> None:
-    """Remember a pre-hook's cwd keyed by (session, call_id) for post-hooks that omit cwd."""
-    if not session or not call_id:
+def record_pending_cwd(session: str, call_id: str, command: str, cwd: Path) -> None:
+    """Record a pending pre-hook `(command, cwd)` under `(session, call_id)` for post-hooks that omit cwd."""
+    if not session or not call_id or not command:
         return
     p = _pending_cwd_file(session, call_id)
+    entries: list[dict[str, str]] = []
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            entries = [
+                e for e in raw if isinstance(e, dict) and isinstance(e.get("command"), str) and isinstance(e.get("cwd"), str)
+            ]
+    except (OSError, ValueError):
+        entries = []
+    entries.append({"command": command, "cwd": str(cwd.resolve())})
+    entries = entries[-50:]
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(str(cwd.resolve()), encoding="utf-8")
+        p.write_text(json.dumps(entries), encoding="utf-8")
     except OSError:
         pass
 
 
-def pop_pending_cwd(session: str, call_id: str) -> Path | None:
-    """Retrieve and remove the pre-hook's recorded cwd for (session, call_id), or None."""
-    if not session or not call_id:
+def pop_pending_cwd(session: str, call_id: str, command: str) -> Path | None:
+    """Tie a post-hook to a pending pre-hook ONLY when unambiguous: exactly one pending entry
+    with the same `command` text in `(session, call_id)`. Otherwise returns None."""
+    if not session or not call_id or not command:
         return None
     p = _pending_cwd_file(session, call_id)
     try:
-        text = p.read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeError):
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return None
+    if not isinstance(raw, list):
+        return None
+    entries = [e for e in raw if isinstance(e, dict) and isinstance(e.get("command"), str) and isinstance(e.get("cwd"), str)]
+    matches = [i for i, e in enumerate(entries) if e["command"] == command]
+    if not matches:
+        return None
+    # Remove matched entry (or all ambiguous duplicates so a second after-event can't false-match).
+    drop = set(matches)
+    remaining = [e for i, e in enumerate(entries) if i not in drop]
     try:
-        p.unlink()
+        if remaining:
+            p.write_text(json.dumps(remaining), encoding="utf-8")
+        else:
+            p.unlink()
     except OSError:
         pass
-    return Path(text) if text else None
+    if len(matches) != 1:
+        return None
+    val = entries[matches[0]]["cwd"].strip()
+    return Path(val) if val else None
 
 
 def _recall_file(repo: Path, session: str, deadline: float | None = None) -> Path:

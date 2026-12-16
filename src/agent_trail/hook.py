@@ -93,12 +93,10 @@ _READONLY_SIMPLE_CMDS = {
     "whoami",
     "id",
     "hostname",
-    "date",
     "printenv",
     "ls",
     "ll",
     "dir",
-    "tree",
     "stat",
     "file",
     "wc",
@@ -127,14 +125,11 @@ _READONLY_SIMPLE_CMDS = {
     "grep",
     "egrep",
     "fgrep",
-    "rg",
     "ag",
     "ack",
-    "fd",
-    "fdfind",
+    "jq",
     "locate",
     "pytest",
-    "mypy",
     "jest",
     "vitest",
 }
@@ -178,8 +173,54 @@ _TRAIL_READONLY_SUBS = {
 
 _FIND_WRITE_FLAGS = {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"}
 _GH_READONLY_ACTIONS = {"view", "list", "status", "diff", "checks"}
-_RECALL_PIPE_CMDS = {"head", "tail"}
+_RECALL_PIPE_CMDS = {"head"}
 _READ_PIPE_CMDS = {"head", "tail", "grep", "egrep", "fgrep"}
+_GIT_GLOBAL_VALUE_FLAGS = {
+    "-C",
+    "-c",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--super-prefix",
+    "--config-env",
+    "--attr-source",
+}
+_GIT_BRANCH_SOLO_FLAGS = {
+    "-a",
+    "--all",
+    "-r",
+    "--remotes",
+    "-v",
+    "-vv",
+    "--verbose",
+    "-l",
+    "--list",
+    "--show-current",
+    "--color",
+    "--no-color",
+    "--abbrev",
+    "--no-abbrev",
+    "--column",
+    "--no-column",
+    "-i",
+    "--ignore-case",
+}
+_GIT_BRANCH_OPT_VAL_FLAGS = {"--contains", "--no-contains", "--merged", "--no-merged", "--points-at"}
+_GIT_BRANCH_VAL_FLAGS = {"--sort", "--format", "--color", "--abbrev", "--column"}
+_GIT_TAG_SOLO_FLAGS = {
+    "-l",
+    "--list",
+    "-v",
+    "--verify",
+    "--color",
+    "--no-color",
+    "--column",
+    "--no-column",
+    "-i",
+    "--ignore-case",
+}
+_GIT_TAG_OPT_VAL_FLAGS = {"--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "-n"}
+_GIT_TAG_VAL_FLAGS = {"--sort", "--format", "--color", "--column"}
 
 
 def _has_unsafe_shell_syntax(cmd: str) -> bool:
@@ -272,9 +313,13 @@ def _has_unquoted_or_doublequoted_var(cmd: str) -> bool:
 def _split_shell_ops(cmd: str) -> list[tuple[str, str]] | None:
     """Split a shell command into `(operator_before, segment)` pairs outside quotes.
 
-    Preserves `>&` fd duplications like `2>&1` instead of treating `&` as backgrounding.
-    Returns None on unclosed quotes or backgrounding `&`.
+    Strips a single trailing newline (`\\r\\n` or `\\n`), preserves `>&` fd duplications like
+    `2>&1` instead of treating `&` as backgrounding, and returns None on unclosed quotes or `&`.
     """
+    if cmd.endswith("\r\n"):
+        cmd = cmd[:-2]
+    elif cmd.endswith("\n"):
+        cmd = cmd[:-1]
     segs: list[tuple[str, str]] = []
     buf: list[str] = []
     op = ""
@@ -366,31 +411,188 @@ def _strip_safe_redirects(tokens: list[str]) -> list[str]:
     return out
 
 
-def _is_readonly_git(args: list[str]) -> bool:
+def _parse_git_globals(args: list[str], cur_dir: Path | None) -> tuple[int, list[Path], bool]:
+    """Skip git global options before the subcommand.
+
+    Returns `(sub_index, target_dirs, replaces_cwd)` where `target_dirs` holds resolved paths from
+    `-C`, `--git-dir`, and `--work-tree`, and `replaces_cwd` is True when `-C` (or both
+    `--git-dir` and `--work-tree`) redirects the command away from `cur_dir`.
+    """
+    git_cwd = cur_dir
+    c_dir: Path | None = None
+    extra_dirs: list[Path] = []
+    saw_git_dir = False
+    saw_work_tree = False
     i = 0
     while i < len(args) and args[i].startswith("-"):
         flag = args[i]
-        if flag in ("-C", "-c", "--git-dir", "--work-tree", "--namespace"):
+        if flag == "--":
+            i += 1
+            break
+        if flag == "-C" and i + 1 < len(args):
+            nxt = _resolve_dir(git_cwd, args[i + 1])
+            if nxt is not None:
+                git_cwd = nxt
+                c_dir = nxt
+            i += 2
+        elif flag.startswith("-C") and len(flag) > 2:
+            nxt = _resolve_dir(git_cwd, flag[2:])
+            if nxt is not None:
+                git_cwd = nxt
+                c_dir = nxt
+            i += 1
+        elif flag in ("--git-dir", "--work-tree") and i + 1 < len(args):
+            nxt = _resolve_dir(git_cwd, args[i + 1])
+            if nxt is not None:
+                extra_dirs.append(nxt)
+                if flag == "--git-dir":
+                    saw_git_dir = True
+                else:
+                    saw_work_tree = True
+            i += 2
+        elif flag.startswith("--git-dir="):
+            nxt = _resolve_dir(git_cwd, flag.split("=", 1)[1])
+            if nxt is not None:
+                extra_dirs.append(nxt)
+                saw_git_dir = True
+            i += 1
+        elif flag.startswith("--work-tree="):
+            nxt = _resolve_dir(git_cwd, flag.split("=", 1)[1])
+            if nxt is not None:
+                extra_dirs.append(nxt)
+                saw_work_tree = True
+            i += 1
+        elif flag in _GIT_GLOBAL_VALUE_FLAGS:
             i += 2
         else:
             i += 1
+    dirs = ([c_dir] if c_dir is not None else []) + extra_dirs
+    replaces_cwd = c_dir is not None or (saw_git_dir and saw_work_tree)
+    return i, dirs, replaces_cwd
+
+
+def _is_readonly_git_branch(rest: list[str]) -> bool:
+    """Allow `git branch` ONLY in its listing forms."""
+    if not rest:
+        return True
+    has_list = False
+    for tok in rest:
+        if tok == "--":
+            break
+        if tok == "--list" or (
+            tok.startswith("-") and not tok.startswith("--") and all(c in "arvli" for c in tok[1:]) and "l" in tok[1:]
+        ):
+            has_list = True
+            break
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a == "--":
+            return has_list
+        if a.startswith("--"):
+            if "=" in a:
+                flag = a.split("=", 1)[0]
+                if flag in _GIT_BRANCH_OPT_VAL_FLAGS or flag in _GIT_BRANCH_VAL_FLAGS:
+                    i += 1
+                    continue
+                return False
+            if a in _GIT_BRANCH_SOLO_FLAGS:
+                i += 1
+                continue
+            if a in _GIT_BRANCH_OPT_VAL_FLAGS:
+                i += 1
+                if i < len(rest) and not rest[i].startswith("-"):
+                    i += 1
+                continue
+            if a in _GIT_BRANCH_VAL_FLAGS:
+                if i + 1 >= len(rest):
+                    return False
+                i += 2
+                continue
+            return False
+        if a.startswith("-") and len(a) > 1:
+            if all(ch in "arvli" for ch in a[1:]):
+                i += 1
+                continue
+            return False
+        if not has_list:
+            return False
+        i += 1
+    return True
+
+
+def _is_readonly_git_tag(rest: list[str]) -> bool:
+    """Allow `git tag` ONLY in its listing / verification forms."""
+    if not rest:
+        return True
+    allow_pos = False
+    for tok in rest:
+        if tok == "--":
+            break
+        if tok in ("-l", "--list", "-v", "--verify"):
+            allow_pos = True
+            break
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a == "--":
+            return allow_pos
+        if a.startswith("--"):
+            if "=" in a:
+                flag = a.split("=", 1)[0]
+                if flag in _GIT_TAG_OPT_VAL_FLAGS or flag in _GIT_TAG_VAL_FLAGS:
+                    i += 1
+                    continue
+                return False
+            if a in _GIT_TAG_SOLO_FLAGS:
+                i += 1
+                continue
+            if a in _GIT_TAG_OPT_VAL_FLAGS:
+                i += 1
+                if i < len(rest) and not rest[i].startswith("-"):
+                    i += 1
+                continue
+            if a in _GIT_TAG_VAL_FLAGS:
+                if i + 1 >= len(rest):
+                    return False
+                i += 2
+                continue
+            return False
+        if a.startswith("-") and len(a) > 1:
+            if a in _GIT_TAG_SOLO_FLAGS:
+                i += 1
+                continue
+            if a == "-n":
+                i += 1
+                if i < len(rest) and rest[i].isdigit():
+                    i += 1
+                continue
+            if a.startswith("-n") and a[2:].isdigit():
+                i += 1
+                continue
+            return False
+        if not allow_pos:
+            return False
+        i += 1
+    return True
+
+
+def _is_readonly_git(args: list[str]) -> bool:
+    i, _, _ = _parse_git_globals(args, None)
     if i >= len(args):
         return True  # `git --version` / `git --help`
     sub = args[i]
     rest = args[i + 1 :]
     if sub in ("diff", "log", "show"):
         return not any(a == "--output" or a.startswith("--output=") for a in rest)
+    if sub == "grep":
+        return not any(a in ("-O", "--open-files-in-pager") or a.startswith("--open-files-in-pager=") for a in rest)
     if sub in _GIT_READONLY_SUBS:
         return True
     if sub == "branch":
-        bad = {"-d", "-D", "-m", "-M", "-c", "-C", "-f", "--delete", "--move", "--copy", "--force", "--set-upstream-to"}
-        if any(a in bad for a in rest):
-            return False
-        if "--list" in rest or "-l" in rest:
-            return True
-        return all(a.startswith("-") for a in rest)
+        return _is_readonly_git_branch(rest)
     if sub == "tag":
-        return not rest or any(a in ("-l", "--list") or a.startswith("--list=") for a in rest)
+        return _is_readonly_git_tag(rest)
     if sub == "worktree":
         return bool(rest) and rest[0] == "list"
     if sub == "remote":
@@ -469,6 +671,10 @@ def _is_readonly_trail(args: list[str]) -> bool:
     return False
 
 
+def _mypy_has_write_flag(args: list[str]) -> bool:
+    return any((a.startswith("--") and "-report" in a) or a == "--junit-xml" or a.startswith("--junit-xml=") for a in args)
+
+
 def _is_readonly_tokens(tokens: list[str]) -> bool:
     tokens = _strip_safe_redirects(tokens)
     if not tokens:
@@ -481,6 +687,29 @@ def _is_readonly_tokens(tokens: list[str]) -> bool:
         return True
     if prog == "find":
         return not any(a in _FIND_WRITE_FLAGS for a in args)
+    if prog in ("fd", "fdfind"):
+        for a in args:
+            if a in ("-x", "-X", "--exec", "--exec-batch") or a.startswith(("--exec=", "--exec-batch=")):
+                return False
+            if a.startswith("-") and not a.startswith("--") and ("x" in a[1:] or "X" in a[1:]):
+                return False
+        return True
+    if prog == "tree":
+        for a in args:
+            if a in ("-o", "--output") or a.startswith(("-o", "--output=")):
+                return False
+            if a.startswith("-") and not a.startswith("--") and "o" in a[1:]:
+                return False
+        return True
+    if prog == "rg":
+        return not any(a == "--pre" or a.startswith("--pre=") for a in args)
+    if prog == "date":
+        return not any(
+            a in ("-s", "--set") or a.startswith(("-s", "--set=")) or (not a.startswith("-") and not a.startswith("+"))
+            for a in args
+        )
+    if prog == "mypy":
+        return not _mypy_has_write_flag(args)
     if prog == "git":
         return _is_readonly_git(args)
     if prog == "gh":
@@ -494,16 +723,10 @@ def _is_readonly_tokens(tokens: list[str]) -> bool:
             mod = args[1]
             if mod == "agent_trail":
                 return _is_readonly_trail(args[2:])
-            if mod in ("pytest", "unittest", "mypy"):
+            if mod in ("pytest", "unittest"):
                 return True
-        return False
-    if prog == "ruff":
-        if not args:
-            return False
-        if args[0] == "check":
-            return not any(a == "--fix" or a.startswith("--fix") for a in args[1:])
-        if args[0] == "format":
-            return any(a in ("--check", "--diff") for a in args[1:])
+            if mod == "mypy":
+                return not _mypy_has_write_flag(args[2:])
         return False
     if prog == "cargo":
         if not args:
@@ -566,7 +789,7 @@ def _is_safe_pipe_stage(seg: str, allowed_progs: set[str]) -> bool:
     return Path(tokens[0]).name in allowed_progs
 
 
-def is_readonly_shell(cmd: str) -> bool:
+def is_readonly_shell(cmd: str, cwd: Path | None = None) -> bool:
     """Simple, conservative read-only shell check before a session has completed `trail recall`.
 
     Allows a single read-only command (or test runner) with no control flow, except harmless
@@ -578,7 +801,7 @@ def is_readonly_shell(cmd: str) -> bool:
     if _has_unsafe_shell_syntax(cmd):
         return False
     # Allow a clean `cd <path> && trail recall <words>` so recall itself can run before unlock.
-    if recall_target_repo(cmd, Path.cwd()) is not None:
+    if recall_target_repo(cmd, cwd or Path.cwd(), require_config=False) is not None:
         return True
     ops = _split_shell_ops(cmd)
     if not ops:
@@ -611,8 +834,12 @@ def _resolve_dir(base: Path | None, raw: str) -> Path | None:
         return None
 
 
-def _parse_plain_recall(seg: str, cur_dir: Path | None) -> Path | None:
-    """Parse a plain `trail recall <words>` segment (no env-var prefix, no `$VAR` expansion)."""
+def _parse_plain_recall(seg: str, cur_dir: Path | None, *, require_config: bool = True) -> Path | None:
+    """Parse a plain `trail recall <words>` segment (no env-var prefix, no `$VAR` expansion).
+
+    Resolves the repository root with `config.resolve_root` so explicit `--root` matches the CLI
+    literally (no upward walk), and withholds credit when that root has no `.trail.toml`.
+    """
     if _has_unquoted_or_doublequoted_var(seg):
         return None
     try:
@@ -630,20 +857,20 @@ def _parse_plain_recall(seg: str, cur_dir: Path | None) -> Path | None:
     elif prog not in ("trail", "agent-trail"):
         return None
 
-    target_dir = cur_dir
+    explicit_root: Path | None = None
     i = 0
     while i < len(args) and args[i].startswith("-"):
         if args[i] == "--root" and i + 1 < len(args):
-            nxt = _resolve_dir(target_dir, args[i + 1])
+            nxt = _resolve_dir(cur_dir, args[i + 1])
             if nxt is None:
                 return None
-            target_dir = nxt
+            explicit_root = nxt
             i += 2
         elif args[i].startswith("--root="):
-            nxt = _resolve_dir(target_dir, args[i].split("=", 1)[1])
+            nxt = _resolve_dir(cur_dir, args[i].split("=", 1)[1])
             if nxt is None:
                 return None
-            target_dir = nxt
+            explicit_root = nxt
             i += 1
         else:
             return None
@@ -683,17 +910,22 @@ def _parse_plain_recall(seg: str, cur_dir: Path | None) -> Path | None:
             return None  # unknown flag, abbreviation, or --help
         query_words.append(a)
         k += 1
-    if not any(w.strip() for w in query_words) or target_dir is None:
+    if not any(w.strip() for w in query_words):
         return None
-    return config_mod.find_root(target_dir)
+    if explicit_root is None and cur_dir is None:
+        return None
+    root = config_mod.resolve_root(explicit_root, cur_dir)
+    if require_config and not (root / config_mod.CONFIG_NAME).is_file():
+        return None
+    return root
 
 
-def recall_target_repo(cmd: str, default_cwd: Path | None) -> Path | None:
+def recall_target_repo(cmd: str, default_cwd: Path | None, *, require_config: bool = True) -> Path | None:
     """Credit recall ONLY from a plain, single `trail recall <words>` command.
 
     Allowed extras: optional leading `cd <path> &&`, optional `--root <path>`, and trailing
-    `2>&1` / `/dev/null` and `| head` / `| tail`. Anything with `||`, `;`, a pipe into
-    anything else, `$(...)`, backticks, or env-var prefixes returns None.
+    `2>&1` / `/dev/null` and `| head`. Anything with `||`, `;`, a pipe into anything else,
+    `$(...)`, backticks, or env-var prefixes returns None.
     """
     if not cmd or not cmd.strip() or _has_unsafe_shell_syntax(cmd):
         return None
@@ -716,19 +948,29 @@ def recall_target_repo(cmd: str, default_cwd: Path | None) -> Path | None:
         cur_dir = nxt
         idx = 1
     recall_seg = ops[idx][1]
-    recalled = _parse_plain_recall(recall_seg, cur_dir)
+    recalled = _parse_plain_recall(recall_seg, cur_dir, require_config=require_config)
     if recalled is None:
         return None
-    # Any trailing segments must be `| head` or `| tail` only.
+    # Any trailing segments must be `| head` only (`| tail` drops the recall header).
     for op, seg in ops[idx + 1 :]:
         if op != "|" or not _is_safe_pipe_stage(seg, _RECALL_PIPE_CMDS):
             return None
     return recalled
 
 
-def _extract_response_text(data: dict[str, Any]) -> str:
+def _extract_response_text(data: dict[str, Any], agent: str = "") -> str:
     """Pull output text from a post-tool hook payload (Claude, Codex, Cursor, Gemini, Antigravity)."""
     parts: list[str] = []
+    if agent == "antigravity":
+        val = data.get("result")
+        if isinstance(val, str) and val:
+            parts.append(val)
+        elif isinstance(val, dict):
+            for key in ("stdout", "output", "content", "llmContent", "returnDisplay", "text"):
+                v = val.get(key)
+                if isinstance(v, str) and v:
+                    parts.append(v)
+        return "\n".join(parts)
     for top_key in ("tool_response", "result", "toolResult"):
         val = data.get(top_key)
         if isinstance(val, str) and val:
@@ -744,7 +986,7 @@ def _extract_response_text(data: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
-def _post_tool_recall_succeeded(data: dict[str, Any]) -> bool:
+def _post_tool_recall_succeeded(data: dict[str, Any], agent: str = "") -> bool:
     """True when a post-tool payload reports exit 0 / no error AND topical recall output."""
     if data.get("error") or data.get("is_error") is True or data.get("isError") is True or data.get("interrupted") is True:
         return False
@@ -755,7 +997,8 @@ def _post_tool_recall_succeeded(data: dict[str, Any]) -> bool:
         val = data.get(key)
         if val is not None and val != 0:
             return False
-    for container_key in ("tool_response", "result", "toolResult"):
+    containers = ("result",) if agent == "antigravity" else ("tool_response", "result", "toolResult")
+    for container_key in containers:
         tr = data.get(container_key)
         if isinstance(tr, dict):
             if tr.get("error") or tr.get("is_error") is True or tr.get("isError") is True or tr.get("interrupted") is True:
@@ -764,7 +1007,7 @@ def _post_tool_recall_succeeded(data: dict[str, Any]) -> bool:
                 val = tr.get(key)
                 if val is not None and val != 0:
                     return False
-    text = _extract_response_text(data)
+    text = _extract_response_text(data, agent=agent)
     if not text:
         return False
     return bool(_RECALL_OUTPUT_RE.search(text))
@@ -1131,8 +1374,13 @@ def _extract_edit_repos(data: dict[str, Any], cwd: Path) -> list[Path]:
 
 
 def _shell_target_repos(data: dict[str, Any], cmd: str, default_repo: Path, cwd: Path) -> list[Path]:
-    """Return every repository targeted by a shell command (`cwd`, `tool_input.dir_path`,
-    `cd`/`pushd`, `env -C`/`--chdir`, `uv --directory`/`--project`, `git -C`)."""
+    """Return the repository/repositories actually targeted by a shell command (`cwd`,
+    `tool_input.dir_path`, `cd`/`pushd`, `env -C`/`--chdir`, `uv --directory`/`--project`,
+    `git [globals] -C`/`--git-dir`/`--work-tree`).
+
+    Gates only on the repos the command's segments actually target, so a command aimed solely at
+    repo B after recalling B is not blocked by an uncredited repo A.
+    """
     repos: list[Path] = []
 
     def add_dir(d: Path) -> None:
@@ -1142,13 +1390,9 @@ def _shell_target_repos(data: dict[str, Any], cmd: str, default_repo: Path, cwd:
 
     override = _tool_dir_override(data, cwd)
     base_dir = override if override is not None else cwd
-    if override is not None:
-        add_dir(override)
-    if default_repo not in repos:
-        repos.append(default_repo)
-
     ops = _split_shell_ops(cmd)
     if not ops:
+        add_dir(base_dir)
         return repos
     cur_dir = base_dir.resolve()
     for _, seg in ops:
@@ -1158,6 +1402,7 @@ def _shell_target_repos(data: dict[str, Any], cmd: str, default_repo: Path, cwd:
         try:
             tokens = shlex.split(s)
         except ValueError:
+            add_dir(cur_dir)
             continue
         # Drop leading VAR=val assignments when scanning for directory-changing flags.
         while tokens and _ENV_ASSIGN_RE.match(tokens[0]):
@@ -1169,49 +1414,82 @@ def _shell_target_repos(data: dict[str, Any], cmd: str, default_repo: Path, cwd:
             nxt = _resolve_dir(cur_dir, tokens[1])
             if nxt is not None:
                 cur_dir = nxt
-                add_dir(nxt)
+            else:
+                add_dir(cur_dir)
             continue
-        # Scan for `env -C / --chdir`, `uv --directory / --project`, `git -C`.
+        seg_dir = cur_dir
+        seg_targets: list[Path] = []
+        seg_replaces_cwd = False
         i = 0
         while i < len(tokens):
-            tok = tokens[i]
-            p = Path(tok).name
+            p = Path(tokens[i]).name
             if p == "env":
                 j = i + 1
                 while j < len(tokens):
                     if tokens[j] in ("-C", "--chdir") and j + 1 < len(tokens):
-                        nxt = _resolve_dir(cur_dir, tokens[j + 1])
+                        nxt = _resolve_dir(seg_dir, tokens[j + 1])
                         if nxt is not None:
-                            add_dir(nxt)
+                            seg_dir = nxt
+                            seg_targets.append(nxt)
+                            seg_replaces_cwd = True
                         j += 2
                     elif tokens[j].startswith("--chdir="):
-                        nxt = _resolve_dir(cur_dir, tokens[j].split("=", 1)[1])
+                        nxt = _resolve_dir(seg_dir, tokens[j].split("=", 1)[1])
                         if nxt is not None:
-                            add_dir(nxt)
+                            seg_dir = nxt
+                            seg_targets.append(nxt)
+                            seg_replaces_cwd = True
+                        j += 1
+                    elif tokens[j].startswith("-C") and len(tokens[j]) > 2:
+                        nxt = _resolve_dir(seg_dir, tokens[j][2:])
+                        if nxt is not None:
+                            seg_dir = nxt
+                            seg_targets.append(nxt)
+                            seg_replaces_cwd = True
                         j += 1
                     elif tokens[j].startswith("-") or _ENV_ASSIGN_RE.match(tokens[j]):
                         j += 1
                     else:
                         break
-            elif p == "uv":
+                i = j
+                continue
+            if p == "uv":
                 j = i + 1
                 while j < len(tokens):
                     if tokens[j] in ("--directory", "--project") and j + 1 < len(tokens):
-                        nxt = _resolve_dir(cur_dir, tokens[j + 1])
+                        nxt = _resolve_dir(seg_dir, tokens[j + 1])
                         if nxt is not None:
-                            add_dir(nxt)
+                            seg_dir = nxt
+                            seg_targets.append(nxt)
+                            seg_replaces_cwd = True
                         j += 2
                     elif tokens[j].startswith(("--directory=", "--project=")):
-                        nxt = _resolve_dir(cur_dir, tokens[j].split("=", 1)[1])
+                        nxt = _resolve_dir(seg_dir, tokens[j].split("=", 1)[1])
                         if nxt is not None:
-                            add_dir(nxt)
+                            seg_dir = nxt
+                            seg_targets.append(nxt)
+                            seg_replaces_cwd = True
                         j += 1
-                    j += 1
-            elif p == "git" and i + 2 < len(tokens) and tokens[i + 1] == "-C":
-                nxt = _resolve_dir(cur_dir, tokens[i + 2])
-                if nxt is not None:
-                    add_dir(nxt)
-            i += 1
+                    else:
+                        j += 1
+                break
+            if p == "git":
+                _, git_dirs, git_replaces = _parse_git_globals(tokens[i + 1 :], seg_dir)
+                if git_dirs:
+                    seg_targets.extend(git_dirs)
+                if git_replaces:
+                    seg_replaces_cwd = True
+                break
+            break
+        if seg_targets:
+            for d in seg_targets:
+                add_dir(d)
+            if not seg_replaces_cwd:
+                add_dir(cur_dir)
+        else:
+            add_dir(cur_dir)
+    if not repos:
+        add_dir(cur_dir)
     return repos
 
 
@@ -1227,6 +1505,7 @@ def _check_pre_tool(
     shell_tools: set[str],
     *,
     transcript_paths: list[Path] | None = None,
+    emit_notice: bool = True,
     deadline: float | None = None,
 ) -> tuple[bool, str]:
     """Return `(deny, notice)`.
@@ -1234,11 +1513,12 @@ def _check_pre_tool(
     - `deny=True` blocks the tool until this session completes a topical `trail recall` in the
       repository being modified.
     - `deny=False, notice="..."` fails open with a one-time notice when tracking cannot be
-      stored or there is no session id.
+      stored or there is no session id (when `emit_notice` is False, fails open without
+      consuming the one-time notice).
     """
     is_shell = tool_name in shell_tools
     if is_shell:
-        if is_readonly_shell(cmd):
+        if is_readonly_shell(cmd, cwd=cwd):
             return False, ""
         shell_roots = _shell_target_repos(data, cmd, default_repo, cwd)
         target_repos = [(r, default_cfg if r == default_repo else config_mod.load(r)) for r in shell_roots]
@@ -1255,15 +1535,15 @@ def _check_pre_tool(
         if not target_cfg.found or not target_cfg.require_recall:
             continue
         if not session:
-            return False, _fail_open_notice("no_session", target_repo, session, deadline=deadline)
+            return False, _fail_open_notice("no_session", target_repo, session, deadline=deadline) if emit_notice else ""
         if R.has_recalled(target_repo, session, deadline=deadline):
             continue
         if transcript_paths and transcript_has_recall_for_repo(transcript_paths, target_repo, deadline=deadline):
             if not R.record_recall(target_repo, session, deadline=deadline):
-                return False, _fail_open_notice("unwritable", target_repo, session, deadline=deadline)
+                return False, (_fail_open_notice("unwritable", target_repo, session, deadline=deadline) if emit_notice else "")
             continue
         if not R.can_store_recall(target_repo, session, deadline=deadline):
-            return False, _fail_open_notice("unwritable", target_repo, session, deadline=deadline)
+            return False, _fail_open_notice("unwritable", target_repo, session, deadline=deadline) if emit_notice else ""
         return True, ""
     return False, ""
 
@@ -1275,6 +1555,7 @@ def _record_shell_post(
     session: str,
     cmd: str,
     *,
+    agent: str = "",
     emit_notice: bool = True,
     deadline: float | None = None,
 ) -> str:
@@ -1282,7 +1563,7 @@ def _record_shell_post(
 
     When `emit_notice` is False (for post-tool schemas that cannot display a message to the
     user/agent, such as Cursor `afterShellExecution` and Antigravity `PostToolUse`), does NOT
-    consume the one-time fail-open warning so the next pre-tool call shows it instead.
+    consume the one-time fail-open warning so another event that can display it shows it instead.
     """
     if not cmd:
         return ""
@@ -1300,7 +1581,7 @@ def _record_shell_post(
     recalled_repo = recall_target_repo(cmd, eff_cwd)
     if recalled_repo is None:
         return ""
-    if not _post_tool_recall_succeeded(data):
+    if not _post_tool_recall_succeeded(data, agent=agent):
         return ""
     recalled_cfg = config_mod.load(recalled_repo)
     if not recalled_cfg.found:
@@ -1393,7 +1674,7 @@ def _claude(data: dict[str, Any], repo: Path, cfg: Config, cwd: Path, event: str
             }
         return {"systemMessage": notice} if notice else None
     if event == "PostToolUse":
-        notice = _record_shell_post(data, repo, cwd, session, _command(data), emit_notice=True, deadline=deadline)
+        notice = _record_shell_post(data, repo, cwd, session, _command(data), agent="claude", emit_notice=True, deadline=deadline)
         return {"systemMessage": notice} if notice else None
     if not cfg.found:
         return None
@@ -1443,7 +1724,7 @@ def _codex(data: dict[str, Any], repo: Path, cfg: Config, cwd: Path, event: str,
             }
         return {"systemMessage": notice} if notice else None
     if event == "PostToolUse":
-        notice = _record_shell_post(data, repo, cwd, session, _command(data), emit_notice=True, deadline=deadline)
+        notice = _record_shell_post(data, repo, cwd, session, _command(data), agent="codex", emit_notice=True, deadline=deadline)
         return {"systemMessage": notice} if notice else None
     if not cfg.found:
         return None
@@ -1483,10 +1764,19 @@ def _cursor(data: dict[str, Any], repo: Path, cfg: Config, cwd: Path, event: str
     if event == "preToolUse":
         tool_name = str(data.get("tool_name") or "")
         cmd = _command(data) if tool_name in _CURSOR_SHELL_TOOLS else ""
-        if tool_name in _CURSOR_SHELL_TOOLS and session and cid:
-            R.record_pending_cwd(session, cid, cwd)
-        deny, notice = _check_pre_tool(
-            data, repo, cfg, cwd, session, tool_name, cmd, _CURSOR_WRITE_TOOLS, _CURSOR_SHELL_TOOLS, deadline=deadline
+        # Cursor only displays `user_message` on deny, never on allow, so do not consume the fail-open notice here.
+        deny, _ = _check_pre_tool(
+            data,
+            repo,
+            cfg,
+            cwd,
+            session,
+            tool_name,
+            cmd,
+            _CURSOR_WRITE_TOOLS,
+            _CURSOR_SHELL_TOOLS,
+            emit_notice=False,
+            deadline=deadline,
         )
         if deny:
             return {
@@ -1494,33 +1784,45 @@ def _cursor(data: dict[str, Any], repo: Path, cfg: Config, cwd: Path, event: str
                 "user_message": "Blocked until this session runs `trail recall`.",
                 "agent_message": DENY_REASON,
             }
-        return {"permission": "allow", "user_message": notice} if notice else {"permission": "allow"}
+        return {"permission": "allow"}
     if event == "beforeShellExecution":
         cmd = _command(data)
-        if session and cid:
-            R.record_pending_cwd(session, cid, cwd)
-        deny, notice = _check_pre_tool(data, repo, cfg, cwd, session, "Shell", cmd, set(), {"Shell"}, deadline=deadline)
+        deny, _ = _check_pre_tool(
+            data, repo, cfg, cwd, session, "Shell", cmd, set(), {"Shell"}, emit_notice=False, deadline=deadline
+        )
         if deny:
             return {
                 "permission": "deny",
                 "user_message": "Blocked until this session runs `trail recall`.",
                 "agent_message": DENY_REASON,
             }
-        return {"permission": "allow", "user_message": notice} if notice else {"permission": "allow"}
+        if session and cid and cmd:
+            R.record_pending_cwd(session, cid, cmd, cwd)
+        return {"permission": "allow"}
     if event == "afterShellExecution":
+        cmd = _command(data)
         raw_cwd = data.get("cwd")
         post_cwd: Path | None
         if isinstance(raw_cwd, str) and raw_cwd.strip():
             post_cwd = Path(raw_cwd).resolve()
         else:
-            # No cwd on afterShellExecution: tie to the matching pre-hook's cwd (if any); untied -> no credit.
-            post_cwd = R.pop_pending_cwd(session, cid)
-        _record_shell_post(data, repo, post_cwd, session, _command(data), emit_notice=False, deadline=deadline)
+            # No cwd on afterShellExecution: tie only when there is a single unambiguous pending
+            # pre-hook entry with the exact same command text in this conversation & generation.
+            post_cwd = R.pop_pending_cwd(session, cid, cmd)
+        _record_shell_post(data, repo, post_cwd, session, cmd, agent="cursor", emit_notice=False, deadline=deadline)
         return {}
     if not cfg.found:
         return {}
     if event == "sessionStart":
         ctx = _start_context(repo, cfg, include_digest=True, earlier=True, deadline=deadline)
+        notice = ""
+        if cfg.require_recall:
+            if not session:
+                notice = _fail_open_notice("no_session", repo, session, deadline=deadline)
+            elif not R.can_store_recall(repo, session, deadline=deadline):
+                notice = _fail_open_notice("unwritable", repo, session, deadline=deadline)
+        if notice:
+            ctx = f"{ctx}\n\n{notice}" if ctx else notice
         return {"additional_context": ctx} if ctx else {}
     if event == "stop":
         if int(data.get("loop_count") or 0) > 0:
@@ -1546,7 +1848,7 @@ def _gemini(data: dict[str, Any], repo: Path, cfg: Config, cwd: Path, event: str
             return {"decision": "deny", "reason": DENY_REASON}
         return {"systemMessage": notice} if notice else {}
     if event == "AfterTool":
-        notice = _record_shell_post(data, repo, cwd, session, _command(data), emit_notice=True, deadline=deadline)
+        notice = _record_shell_post(data, repo, cwd, session, _command(data), agent="gemini", emit_notice=True, deadline=deadline)
         return {"systemMessage": notice} if notice else {}
     if not cfg.found:
         return {}
@@ -1587,7 +1889,7 @@ def _antigravity(data: dict[str, Any], repo: Path, cfg: Config, cwd: Path, event
             return {"decision": "deny", "reason": DENY_REASON}
         return {"decision": "allow", "reason": notice} if notice else {}
     if event == "PostToolUse":
-        _record_shell_post(data, repo, cwd, session, _command(data), emit_notice=False, deadline=deadline)
+        _record_shell_post(data, repo, cwd, session, _command(data), agent="antigravity", emit_notice=False, deadline=deadline)
         return {}
     if not cfg.found:
         return {}

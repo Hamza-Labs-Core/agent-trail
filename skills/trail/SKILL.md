@@ -137,7 +137,8 @@ in a repository with a `.trail.toml`. On PreToolUse (when `hooks.require_recall`
 default), it acts as a guard against forgetting to read the trail (not a security boundary
 against evasion): it blocks file-changing tools (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`)
 and unclassified `Bash`/`PowerShell` commands until this session completes a plain, single,
-successful topical `trail recall "<words>"` for the repository being edited (a successful
+successful topical `trail recall "<words>"` (optionally with leading `cd <path> &&`, `--root <path>`,
+and trailing `2>&1` or `| head`) for the repository being edited (a successful
 search with zero matches counts; overview-only `trail recall` / `trail recall ""`, failed,
 and cancelled recalls do not; test runners remain allowed and may write build output/caches). On
 SessionStart, it reminds you to run `trail recall` before changing anything, injects a short

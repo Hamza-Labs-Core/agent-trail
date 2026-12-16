@@ -370,10 +370,29 @@ def test_conservative_readonly_shell_allowlist() -> None:
         "find src -name '*.py'",
         "gh pr view 3",
         "gh issue list",
+        "jq -r '.name' package.json",
+        "fd '*.py' src",
+        "tree src",
+        "mypy src",
+        "git branch",
+        "git branch -a",
+        "git branch -r",
+        "git branch -v",
+        "git branch -vv",
+        "git branch --list",
+        "git branch --list 'feat/*'",
+        "git branch --contains HEAD",
+        "git branch --merged main",
+        "git branch --no-merged main",
+        "git branch --show-current",
+        "git branch --points-at HEAD",
+        "git tag",
+        "git tag -l 'v*'",
+        "git status\n",
+        "git status\r\n",
+        "trail recall cache\n",
         "pytest",
         "uv run --group dev pytest",
-        "uv run ruff check .",
-        "uv run ruff format --check .",
         "cargo test",
         "npm test",
     ):
@@ -381,12 +400,38 @@ def test_conservative_readonly_shell_allowlist() -> None:
 
     for blocked in (
         "git status && git diff",  # control flow disallowed before recall (scope B)
+        "git status\nrm a.txt",
         "sed -n '1,10p' README.md",  # sed removed (can write via w / -i)
         "sed -e 'w out.txt' README.md",
         "sort -o out.txt a.txt",
         "sort -uo out.txt a.txt",
         "uniq a.txt out.txt",
         "xxd a.txt out.txt",
+        "fd -x rm",
+        "fd -X rm",
+        "fd --exec rm",
+        "fd --exec-batch rm",
+        "fd -Hx rm",
+        "ruff check .",
+        "ruff check --output-file out.txt",
+        "uv run ruff check .",
+        "uv run ruff format --check .",
+        "tree -o out.txt",
+        "tree -ao out.txt",
+        "rg --pre sh foo",
+        "date -s 2026-01-01",
+        "mypy --html-report /tmp/r src",
+        "python3 -m mypy --junit-xml out.xml src",
+        "git branch --unset-upstream",
+        "git branch --set-upstream-to=origin/main",
+        "git branch --set-upstream-to origin/main",
+        "git branch -u origin/main",
+        "git branch new-branch",
+        "git branch -d old-branch",
+        "git branch --list --unset-upstream",
+        "git tag v1.0",
+        "git tag -d v1.0",
+        "git tag -l -d v1.0",
         "git diff --output=out.diff",
         "git symbolic-ref HEAD refs/heads/evil",
         "git config user.name evil",
@@ -415,16 +460,17 @@ def test_conservative_readonly_shell_allowlist() -> None:
 
 
 def test_recall_credit_strict_single_command_rules(tmp_path: Path) -> None:
-    """Regression (round 3 scope A): only plain single `trail recall <words>` (optional cd &&, --root, 2>&1, | head/tail)."""
+    """Regression (round 3 scope A & round 4 items 5, 8): plain single `trail recall <words>` (optional cd &&, --root, 2>&1, | head; no | tail)."""
     repo_a = _make_trail_repo(tmp_path / "repo_a")
     repo_b = _make_trail_repo(tmp_path / "repo_b")
     assert hook.recall_target_repo('trail recall "auth"', repo_a) == repo_a
     assert hook.recall_target_repo("trail recall orchard 2>&1", repo_a) == repo_a
+    assert hook.recall_target_repo("trail recall cache\n", repo_a) == repo_a
     assert hook.recall_target_repo('trail recall "auth" 2>&1 | head -n 10', repo_a) == repo_a
-    assert hook.recall_target_repo('trail recall "auth" | tail -n 5', repo_a) == repo_a
     assert hook.recall_target_repo(f'cd "{repo_b}" && trail recall "auth"', repo_a) == repo_b
     assert hook.recall_target_repo(f'trail --root "{repo_b}" recall "auth"', repo_a) == repo_b
     for bad in (
+        'trail recall "auth" | tail -n 5',
         "true || trail recall x",
         f'cd "{repo_b}" | trail recall x',
         f'trial=1 env -C "{repo_b}" trail recall x',
@@ -1127,14 +1173,18 @@ def test_unwritable_state_and_missing_session_id_fail_open_and_warn_once(repo: P
         assert cx1 is not None and "systemMessage" in cx1 and "not writable" in cx1["systemMessage"].lower()
         assert codex(repo, "PreToolUse", session_id="ro-cx", tool_name="apply_patch") is None
 
-        # Cursor: run afterShellExecution first (cannot show notice), then preToolUse MUST still show it!
+        # Cursor: preToolUse/beforeShellExecution allow responses ignore user_message, so they must
+        # fail open WITHOUT consuming the notice; sessionStart delivers it once via additional_context.
         assert (
             cursor(repo, "afterShellExecution", conversation_id="ro-cu", cwd=str(repo), command='trail recall "x"', output=ok_out)
             == {}
         )
-        cu1 = cursor(repo, "preToolUse", conversation_id="ro-cu", tool_name="Write")
-        assert cu1 is not None and cu1["permission"] == "allow" and "not writable" in str(cu1.get("user_message", "")).lower()
         assert cursor(repo, "preToolUse", conversation_id="ro-cu", tool_name="Write") == {"permission": "allow"}
+        assert cursor(repo, "beforeShellExecution", conversation_id="ro-cu", command="touch x") == {"permission": "allow"}
+        cu_start1 = cursor(repo, "sessionStart", conversation_id="ro-cu")
+        assert cu_start1 is not None and "not writable" in str(cu_start1.get("additional_context", "")).lower()
+        cu_start2 = cursor(repo, "sessionStart", conversation_id="ro-cu")
+        assert cu_start2 is not None and "not writable" not in str(cu_start2.get("additional_context", "")).lower()
 
         gm1 = hook.handle(
             {"hook_event_name": "BeforeTool", "session_id": "ro-gm", "tool_name": "write_file"}, repo, agent="gemini"
@@ -1416,3 +1466,271 @@ def test_the_block_is_replaced_between_its_markers(tmp_path: Path) -> None:
     integrations.write_block(p, "two")
     text = p.read_text()
     assert "one" not in text and "two" in text and text.endswith("after\n")
+
+
+def test_round4_cursor_overlapping_calls_tie_only_when_unambiguous(tmp_path: Path) -> None:
+    """Regression (round 4 blocker 1): tie Cursor afterShellExecution without cwd ONLY when exactly one pending pre-event matches command."""
+    repo_a = _make_trail_repo(tmp_path / "repo_a")
+    repo_b = _make_trail_repo(tmp_path / "repo_b")
+    ok_out = 'trail recall: nothing in 0 events matches "ui" (0 lessons searched)'
+
+    # Repro: before(recall in B), then before(`ls -la` in A), then after(recall, no cwd) -> credits B, NOT A!
+    assert hook.handle(
+        {
+            "hook_event_name": "beforeShellExecution",
+            "conversation_id": "cu-ov1",
+            "generation_id": "gen-1",
+            "workspace_roots": [str(repo_a), str(repo_b)],
+            "cwd": str(repo_b),
+            "command": 'trail recall "ui"',
+        },
+        repo_b,
+        agent="cursor",
+    ) == {"permission": "allow"}
+    assert hook.handle(
+        {
+            "hook_event_name": "beforeShellExecution",
+            "conversation_id": "cu-ov1",
+            "generation_id": "gen-1",
+            "workspace_roots": [str(repo_a), str(repo_b)],
+            "cwd": str(repo_a),
+            "command": "ls -la",
+        },
+        repo_a,
+        agent="cursor",
+    ) == {"permission": "allow"}
+    hook.handle(
+        {
+            "hook_event_name": "afterShellExecution",
+            "conversation_id": "cu-ov1",
+            "generation_id": "gen-1",
+            "workspace_roots": [str(repo_a), str(repo_b)],
+            "command": 'trail recall "ui"',
+            "output": ok_out,
+        },
+        repo_a,
+        agent="cursor",
+    )
+    assert remind.has_recalled(repo_b, "cu-ov1") and not remind.has_recalled(repo_a, "cu-ov1")
+
+    # Ambiguous: two overlapping pre-events with the SAME command in B and A -> NO credit to either.
+    for target in (repo_b, repo_a):
+        assert hook.handle(
+            {
+                "hook_event_name": "beforeShellExecution",
+                "conversation_id": "cu-ambig",
+                "generation_id": "gen-2",
+                "workspace_roots": [str(repo_a), str(repo_b)],
+                "cwd": str(target),
+                "command": 'trail recall "ui"',
+            },
+            target,
+            agent="cursor",
+        ) == {"permission": "allow"}
+    hook.handle(
+        {
+            "hook_event_name": "afterShellExecution",
+            "conversation_id": "cu-ambig",
+            "generation_id": "gen-2",
+            "workspace_roots": [str(repo_a), str(repo_b)],
+            "command": 'trail recall "ui"',
+            "output": ok_out,
+        },
+        repo_a,
+        agent="cursor",
+    )
+    assert not remind.has_recalled(repo_a, "cu-ambig") and not remind.has_recalled(repo_b, "cu-ambig")
+
+
+def test_round4_explicit_root_subdir_matches_cli_and_withholds_credit(tmp_path: Path) -> None:
+    """Regression (round 4 blocker 2): `trail --root src recall cache` uses src literally (no .trail.toml) and must NOT unlock A."""
+    repo_a = _make_trail_repo(tmp_path / "repo_a")
+    src = repo_a / "src"
+    src.mkdir()
+    ok_out = 'trail recall: nothing in 0 events matches "cache" (0 lessons searched)'
+
+    # Shared resolver: explicit --root is literal; omitting --root walks upward from subdir.
+    assert config.resolve_root("src", repo_a) == src.resolve()
+    assert config.resolve_root(None, src) == repo_a.resolve()
+    assert hook.recall_target_repo("trail --root src recall cache", repo_a) is None
+    assert hook.recall_target_repo("trail recall cache", src) == repo_a.resolve()
+
+    # PostToolUse with `trail --root src recall cache` from repo_a gives NO credit.
+    hook.handle(
+        {
+            "hook_event_name": "PostToolUse",
+            "session_id": "s-subroot",
+            "cwd": str(repo_a),
+            "tool_name": "Bash",
+            "tool_input": {"command": "trail --root src recall cache"},
+            "tool_response": {"stdout": ok_out, "exit_code": 0},
+        },
+        repo_a,
+        agent="claude",
+    )
+    assert not remind.has_recalled(repo_a, "s-subroot")
+
+    # Claude transcript fallback with `trail --root src recall cache` also gives NO credit!
+    tr = tmp_path / "subroot.jsonl"
+    tr.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "cwd": str(repo_a),
+                        "message": {
+                            "content": [
+                                {
+                                    "type": "tool_use",
+                                    "id": "tu1",
+                                    "name": "Bash",
+                                    "input": {"command": "trail --root src recall cache"},
+                                }
+                            ]
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "cwd": str(repo_a),
+                        "message": {
+                            "content": [{"type": "tool_result", "tool_use_id": "tu1", "is_error": False, "content": ok_out}]
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    deny = hook.handle(
+        {
+            "hook_event_name": "PreToolUse",
+            "session_id": "s-subroot",
+            "cwd": str(repo_a),
+            "transcript_path": str(tr),
+            "tool_name": "Edit",
+            "tool_input": {"file_path": str(repo_a / "a.py")},
+        },
+        repo_a,
+        agent="claude",
+    )
+    assert deny is not None and deny["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_round4_git_globals_before_C_and_target_only_gating(tmp_path: Path) -> None:
+    """Regressions (round 4 blocker 3 & follow-up 7): git global flags before -C / --git-dir / --work-tree, and target-only gating."""
+    repo_a = _make_trail_repo(tmp_path / "repo_a")
+    repo_b = _make_trail_repo(tmp_path / "repo_b")
+
+    # Credit ONLY repo_a: git global options before -C, plus --git-dir / --work-tree targeting repo_b must be DENIED.
+    remind.record_recall(repo_a, "s-only-a")
+    for cmd in (
+        f'git --no-pager -C "{repo_b}" add .',
+        f'git -c user.name=X -C "{repo_b}" add .',
+        f'git -P -c core.autocrlf=false -C "{repo_b}" add .',
+        f'git --git-dir="{repo_b / ".git"}" --work-tree="{repo_b}" add .',
+        f'git --work-tree="{repo_b}" checkout -- .',
+        f'git --git-dir="{repo_b / ".git"}" commit -m x',
+    ):
+        out = hook.handle(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "s-only-a",
+                "cwd": str(repo_a),
+                "tool_name": "Bash",
+                "tool_input": {"command": cmd},
+            },
+            repo_a,
+            agent="claude",
+        )
+        assert out is not None and out["hookSpecificOutput"]["permissionDecision"] == "deny", cmd
+
+    # Follow-up 7: credit ONLY repo_b; commands aimed solely at repo_b from repo_a are ALLOWED,
+    # while a command that also writes in uncredited repo_a is still DENIED.
+    remind.record_recall(repo_b, "s-only-b")
+    for allowed_b in (
+        f'cd "{repo_b}" && touch x',
+        f'env -C "{repo_b}" touch x',
+        f'git -C "{repo_b}" add .',
+        f'git --no-pager -C "{repo_b}" add .',
+        f'git --git-dir="{repo_b / ".git"}" --work-tree="{repo_b}" add .',
+    ):
+        assert (
+            hook.handle(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "session_id": "s-only-b",
+                    "cwd": str(repo_a),
+                    "tool_name": "Bash",
+                    "tool_input": {"command": allowed_b},
+                },
+                repo_a,
+                agent="claude",
+            )
+            is None
+        ), allowed_b
+
+    # Gemini tool_input.dir_path aimed solely at credited repo_b is ALLOWED.
+    assert (
+        hook.handle(
+            {
+                "hook_event_name": "BeforeTool",
+                "session_id": "s-only-b",
+                "cwd": str(repo_a),
+                "tool_name": "run_shell_command",
+                "tool_input": {"command": "touch x", "dir_path": str(repo_b)},
+            },
+            repo_a,
+            agent="gemini",
+        )
+        == {}
+    )
+
+    # Touching uncredited repo_a before cd into repo_b must still be DENIED.
+    mixed = hook.handle(
+        {
+            "hook_event_name": "PreToolUse",
+            "session_id": "s-only-b",
+            "cwd": str(repo_a),
+            "tool_name": "Bash",
+            "tool_input": {"command": f'touch a && cd "{repo_b}" && touch b'},
+        },
+        repo_a,
+        agent="claude",
+    )
+    assert mixed is not None and mixed["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_round4_antigravity_credits_only_from_documented_result_field(repo: Path) -> None:
+    """Regression (round 4 follow-up 9): Antigravity must ignore output, toolResult, and tool_response and credit only from `result`."""
+    ok_out = 'trail recall: 1 of 1 matching lessons for "api" (1 events)'
+    for wrong_field, payload in (
+        ("output", ok_out),
+        ("toolResult", ok_out),
+        ("tool_response", {"stdout": ok_out}),
+    ):
+        hook.handle(
+            {
+                "hookEventName": "PostToolUse",
+                "conversationId": "ag-field-only",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": 'trail recall "api"'}},
+                wrong_field: payload,
+            },
+            repo,
+            agent="antigravity",
+        )
+        assert not remind.has_recalled(repo, "ag-field-only"), wrong_field
+
+    # Trailing newline on recall command also credits when `result` is present (follow-ups 8 & 9).
+    hook.handle(
+        {
+            "hookEventName": "PostToolUse",
+            "conversationId": "ag-field-only",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": 'trail recall "api"\n'}},
+            "result": ok_out,
+        },
+        repo,
+        agent="antigravity",
+    )
+    assert remind.has_recalled(repo, "ag-field-only")

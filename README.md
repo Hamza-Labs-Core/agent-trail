@@ -87,15 +87,19 @@ All the hooks follow the same safety rules:
 - Recall enforcement is a **guard against honest mistakes** (forgetting to check the lessons),
   not a security boundary against an agent trying to evade it. It unlocks only after a plain,
   single `trail recall "<words>"` (optionally with leading `cd <path> &&`, `--root <path>`,
-  and trailing `2>&1` or `| head` / `| tail`) completes successfully for the repository being
-  edited. A successful topical search with zero matches counts (so new areas and fresh trails
-  unlock cleanly); overview-only `trail recall` / `trail recall ""`, failed, or cancelled
-  recalls do not. Before recall, only simple read-only commands (no control flow, except
-  `2>&1` and `| head` / `| tail` / `| grep`), `trail` read commands, and test runners
-  (`pytest`, `cargo test`, `npm test`, etc.) are allowed; note that test runners may write
-  build output and caches. Unclassified commands are denied until recall completes.
+  and trailing `2>&1` or `| head`) completes successfully for the repository being edited (with
+  explicit `--root` resolved literally, matching the CLI, so a directory without `.trail.toml`
+  never unlocks a parent repo). A successful topical search with zero matches counts (so new
+  areas and fresh trails unlock cleanly); overview-only `trail recall` / `trail recall ""`,
+  failed, or cancelled recalls do not. Before recall, only simple read-only commands (no
+  control flow, except `2>&1` and `| head` / `| tail` / `| grep`), `trail` read commands, and
+  test runners (`pytest`, `cargo test`, `npm test`, etc.) are allowed; note that test runners
+  may write build output and caches. Unclassified commands are denied until recall completes.
 - If the state directory cannot be written or no session id is provided, recall enforcement
-  fails open and emits a one-time notice instead of blocking edits forever.
+  fails open and emits a one-time notice instead of blocking edits forever. Because Cursor's
+  `preToolUse` and `beforeShellExecution` allow responses ignore `user_message`, Cursor emits
+  the fail-open notice through `sessionStart` `additional_context` instead and never consumes
+  the notice on allow responses.
 - Every git call has a timeout, and every hook invocation runs under an overall deadline
   (`hooks.timeout`, default 5 seconds, under every provider's hook timeout).
 - The SessionStart digest scans every source document for secrets and policy rules before
@@ -194,11 +198,12 @@ it they do nothing.
   - **stop:** if a merged PR has no event, it returns a `followup_message`, which Cursor sends
     as the next prompt. It does this once, and only while `loop_count` is 0.
   - **sessionStart:** it returns `additional_context` telling the session to run `trail recall`
-    before changing anything, with a bounded digest of the trail's lessons (`hooks.digest_chars`)
-    and what earlier sessions left unwritten. Note: Cursor's `sessionStart` hook is
-    **asynchronous** (its `additional_context` can race the first turn), so `preToolUse` /
-    `beforeShellExecution` and `.cursor/rules/trail.mdc` provide deterministic enforcement before
-    any edit.
+    before changing anything, with a bounded digest of the trail's lessons (`hooks.digest_chars`),
+    what earlier sessions left unwritten, and any fail-open notice (e.g. unwritable state dir or
+    missing conversation id, since Cursor's `preToolUse`/`beforeShellExecution` allow responses
+    ignore `user_message`). Note: Cursor's `sessionStart` hook is **asynchronous** (its
+    `additional_context` can race the first turn), so `preToolUse` / `beforeShellExecution` and
+    `.cursor/rules/trail.mdc` provide deterministic enforcement before any edit.
   - **sessionEnd:** it logs what's still unwritten.
 
 The hooks need `trail` on the PATH. Cursor also reads `AGENTS.md`, so `--agent agents` works
