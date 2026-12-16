@@ -1773,7 +1773,11 @@ def test_round5_concurrent_cursor_hooks_preserve_all_pending_entries_and_lock_ti
         procs.append((cmd, target, p))
 
     for _, _, p in procs:
-        out, _ = p.communicate(timeout=20)
+        assert p.stdout is not None and p.stderr is not None
+        p.wait(timeout=20)
+        out = p.stdout.read()
+        p.stdout.close()
+        p.stderr.close()
         assert p.returncode == 0
         assert json.loads(out) == {"permission": "allow"}
 
@@ -1791,7 +1795,7 @@ def test_round5_concurrent_cursor_hooks_preserve_all_pending_entries_and_lock_ti
                 sys.executable,
                 "-c",
                 (
-                    "import fcntl, sys, time; "
+                    "import fcntl, sys; "
                     "f = open(sys.argv[1], 'a+'); "
                     "fcntl.flock(f.fileno(), fcntl.LOCK_EX); "
                     "print('LOCKED', flush=True); "
@@ -1810,6 +1814,8 @@ def test_round5_concurrent_cursor_hooks_preserve_all_pending_entries_and_lock_ti
         finally:
             if holder.stdin is not None:
                 holder.stdin.close()
+            if holder.stdout is not None:
+                holder.stdout.close()
             holder.wait(timeout=5)
         # Once unlocked, the untouched entry is still intact and pops cleanly.
         assert remind.pop_pending_cwd("cu-locked", "gen-lk", 'trail recall "lock"') == repo_b.resolve()
