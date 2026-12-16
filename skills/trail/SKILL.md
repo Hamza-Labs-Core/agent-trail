@@ -134,10 +134,12 @@ instead.
 
 The plugin's hook runs at PreToolUse, PostToolUse, Stop, PreCompact, SessionStart and SessionEnd
 in a repository with a `.trail.toml`. On PreToolUse (when `hooks.require_recall` is true, the
-default), it blocks file-changing tools (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`) and
-unclassified shell commands until this session completes a successful topical
-`trail recall "<words>"` for the repository being edited (a successful search with zero matches
-counts; overview-only `trail recall` / `trail recall ""` and failed recalls do not). On
+default), it acts as a guard against forgetting to read the trail (not a security boundary
+against evasion): it blocks file-changing tools (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`)
+and unclassified `Bash`/`PowerShell` commands until this session completes a plain, single,
+successful topical `trail recall "<words>"` for the repository being edited (a successful
+search with zero matches counts; overview-only `trail recall` / `trail recall ""`, failed,
+and cancelled recalls do not; test runners remain allowed and may write build output/caches). On
 SessionStart, it reminds you to run `trail recall` before changing anything, injects a short
 secret-scanned digest of the newest and most-cited lessons on `startup` and `compact`
 (`hooks.digest_chars`, default 3000 characters; `0` turns it off; omitted on `resume`), and

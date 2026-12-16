@@ -295,26 +295,24 @@ def _pack_digest(header: str, entries: list[str], limit: int) -> str:
     return "\n".join(lines)
 
 
-_HEADER_DATE_RE = re.compile(r"^date:\s*['\"]?(\d{4}-\d{2}-\d{2})['\"]?\s*$", re.M)
-
-
 def _expired(deadline: float | None) -> bool:
     return deadline is not None and time.monotonic() >= deadline
 
 
 def _peek_event_date(path: Path) -> str:
-    """Read only the front-matter header (first 512 bytes) to extract `date: YYYY-MM-DD`."""
+    """Read only the front-matter header (up to 4 KB) and parse `date` with `core.parse_front_matter`."""
     try:
         with path.open("rb") as f:
-            head = f.read(512).decode("utf-8", errors="ignore")
+            raw = f.read(4096)
     except OSError:
         return ""
-    if not head.startswith("---\n"):
+    head = raw.decode("utf-8", errors="ignore")
+    try:
+        meta, _ = core.parse_front_matter(str(path), head)
+    except core.TrailError:
         return ""
-    end = head.find("\n---", 4)
-    fm = head[4:end] if end >= 0 else head[4:]
-    m = _HEADER_DATE_RE.search(fm)
-    return m.group(1) if m else ""
+    date = str(meta.get("date", ""))
+    return date if core.DATE_RE.match(date) else ""
 
 
 def _newest_event_paths(cfg: Config, max_events: int = MAX_DIGEST_EVENTS, *, deadline: float | None = None) -> list[Path] | None:

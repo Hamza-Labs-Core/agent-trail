@@ -155,3 +155,11 @@ def test_the_hook_command_reads_stdin_and_exits_0(repo: Path) -> None:
 def test_the_bin_wrapper_runs(repo: Path) -> None:
     r = subprocess.run([str(ROOT / "bin" / "trail"), "--root", str(repo), "check"], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
+
+
+def test_cli_disables_argparse_option_abbreviations(repo: Path) -> None:
+    """Regression (round 3 scope B): `--se` must not abbreviate to `--set` on `trail section`."""
+    write(repo, "docs/trail/current.md", "---\nschema: 1\n---\n\n## Open\n\n- x\n")
+    with pytest.raises(SystemExit) as e:
+        main(["--root", str(repo), "section", "docs/trail/current.md", "Open", "--se", "nope.md"])
+    assert e.value.code == 2

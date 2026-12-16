@@ -84,12 +84,16 @@ All the hooks follow the same safety rules:
 - In a repository with no `.trail.toml`, a hook does nothing (Cursor permission hooks emit
   `{"permission": "allow"}`). Config discovery stops at each repository's `.git` boundary so
   nested independent repositories never inherit a parent's `.trail.toml`.
-- Recall enforcement unlocks only after a completed, successful topical `trail recall "<words>"`
-  for the repository being edited. A successful topical search with zero matches counts (so new
-  areas and fresh trails unlock cleanly); overview-only `trail recall` / `trail recall ""`,
-  failed, or cancelled recalls do not. Before recall, shell commands follow a conservative
-  read-only allowlist (read-only git/gh/search/file inspection, `trail` read commands, and test
-  runners); unclassified commands are denied.
+- Recall enforcement is a **guard against honest mistakes** (forgetting to check the lessons),
+  not a security boundary against an agent trying to evade it. It unlocks only after a plain,
+  single `trail recall "<words>"` (optionally with leading `cd <path> &&`, `--root <path>`,
+  and trailing `2>&1` or `| head` / `| tail`) completes successfully for the repository being
+  edited. A successful topical search with zero matches counts (so new areas and fresh trails
+  unlock cleanly); overview-only `trail recall` / `trail recall ""`, failed, or cancelled
+  recalls do not. Before recall, only simple read-only commands (no control flow, except
+  `2>&1` and `| head` / `| tail` / `| grep`), `trail` read commands, and test runners
+  (`pytest`, `cargo test`, `npm test`, etc.) are allowed; note that test runners may write
+  build output and caches. Unclassified commands are denied until recall completes.
 - If the state directory cannot be written or no session id is provided, recall enforcement
   fails open and emits a one-time notice instead of blocking edits forever.
 - Every git call has a timeout, and every hook invocation runs under an overall deadline

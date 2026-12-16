@@ -66,6 +66,11 @@ def _key(*parts: str) -> str:
     return hashlib.sha256("\x00".join(parts).encode()).hexdigest()[:16]
 
 
+def _legacy_repo_key(rkey: str) -> str:
+    """Pre-SHA-256 fetch stamp key (v0.3.0) for non-sensitive repository path lookup."""
+    return hashlib.sha1(rkey.encode(), usedforsecurity=False).hexdigest()[:16]
+
+
 def merge_numbers(command: str) -> set[int]:
     """Pull request numbers a shell command merges (`gh pr merge 702 --merge`)."""
     return {int(n) for n in MERGE_CMD_RE.findall(command)}
@@ -78,13 +83,23 @@ def fetch_main(repo: Path, cfg: Config, deadline: float | None = None) -> None:
     if deadline is not None and deadline <= time.monotonic():
         return
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    stamp = STATE_DIR / f"last-fetch-{_key(repo_key(repo, deadline=deadline))}"
+    rkey = repo_key(repo, deadline=deadline)
+    stamp = STATE_DIR / f"last-fetch-{_key(rkey)}"
+    legacy = STATE_DIR / f"last-fetch-{_legacy_repo_key(rkey)}"
+    if not stamp.exists() and legacy.is_file():
+        try:
+            legacy.replace(stamp)
+        except OSError:
+            stamp = legacy
     try:
         if time.time() - stamp.stat().st_mtime < FETCH_EVERY:
             return
     except OSError:
         pass
-    stamp.touch()  # first: a fetch that hangs is not tried again at every stop
+    try:
+        stamp.touch()  # first: a fetch that hangs is not tried again at every stop
+    except OSError:
+        pass
     git(repo, "fetch", "-q", cfg.remote, cfg.main_branch, timeout=15, deadline=deadline)
 
 
@@ -179,6 +194,38 @@ def recent_unwritten(repo: Path, cfg: Config, days: int, fetch: bool = True) -> 
 
 def _session_file(repo: Path, session: str, deadline: float | None = None) -> Path:
     return STATE_DIR / "sessions" / f"{_key(repo_key(repo, deadline=deadline), session)}.json"
+
+
+def _pending_cwd_file(session: str, call_id: str) -> Path:
+    return STATE_DIR / "pending_cwd" / f"{_key(session, call_id)}.txt"
+
+
+def record_pending_cwd(session: str, call_id: str, cwd: Path) -> None:
+    """Remember a pre-hook's cwd keyed by (session, call_id) for post-hooks that omit cwd."""
+    if not session or not call_id:
+        return
+    p = _pending_cwd_file(session, call_id)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(str(cwd.resolve()), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def pop_pending_cwd(session: str, call_id: str) -> Path | None:
+    """Retrieve and remove the pre-hook's recorded cwd for (session, call_id), or None."""
+    if not session or not call_id:
+        return None
+    p = _pending_cwd_file(session, call_id)
+    try:
+        text = p.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        return None
+    try:
+        p.unlink()
+    except OSError:
+        pass
+    return Path(text) if text else None
 
 
 def _recall_file(repo: Path, session: str, deadline: float | None = None) -> Path:

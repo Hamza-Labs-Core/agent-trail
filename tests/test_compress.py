@@ -371,3 +371,19 @@ def test_digest_drops_output_when_slow_read_exceeds_deadline(repo: Path, cfg: Co
 
     monkeypatch.setattr(Path, "read_text", slow_read_text)
     assert recall.digest(cfg, deadline=101.0) == ""
+
+
+def test_digest_reads_crlf_event_front_matter_date(repo: Path, cfg: Config) -> None:
+    """Regression (round 3 bug 11): CRLF front matter date is parsed by the same reader as core.parse."""
+    for i in range(10, 45):
+        ev = GOOD.replace("pr: 700", f"pr: {i}").replace("date: 2026-11-06", "date: 2026-01-01")
+        write(repo, f"docs/trail/events/{i:04d}-old-{i}.md", ev)
+    crlf_ev = (
+        GOOD.replace("pr: 700", "pr: 3")
+        .replace("title: A change", "title: CRLF newest lesson")
+        .replace("date: 2026-11-06", "date: 2026-12-20")
+        .replace("\n", "\r\n")
+    )
+    (repo / "docs/trail/events/0003-crlf.md").write_bytes(crlf_ev.encode("utf-8"))
+    out = recall.digest(cfg)
+    assert "0003-crlf: CRLF newest lesson" in out

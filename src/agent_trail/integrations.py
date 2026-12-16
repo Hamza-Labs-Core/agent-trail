@@ -233,12 +233,20 @@ def _mask_inline_code(line: str) -> str:
 
 
 def _strip_markdown_code(text: str) -> str:
-    """Return text with fenced code blocks, 4-space/tab indented code blocks, and inline code spans removed."""
-    kept: list[str] = []
+    """Return text with fenced code blocks, 4-space/tab indented code blocks, and inline code
+    spans (including multiline backtick spans within a paragraph) removed."""
+    paragraphs: list[list[str]] = []
+    cur_para: list[str] = []
     fence_char = ""
     fence_len = 0
     prev_blank = True
     in_indented = False
+
+    def flush() -> None:
+        if cur_para:
+            paragraphs.append(list(cur_para))
+            cur_para.clear()
+
     for raw in text.splitlines():
         if fence_char:
             close_m = re.match(rf"^[ ]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", raw)
@@ -249,11 +257,12 @@ def _strip_markdown_code(text: str) -> str:
             continue
         # Indented code block: starts after start-of-file or blank line with 4+ spaces or a tab.
         if (prev_blank or in_indented) and (raw.startswith("    ") or raw.startswith("\t")):
+            flush()
             in_indented = True
             prev_blank = False
             continue
         if not raw.strip():
-            kept.append("")
+            flush()
             prev_blank = True
             in_indented = False
             continue
@@ -263,13 +272,15 @@ def _strip_markdown_code(text: str) -> str:
             marker, info = open_m.group(1), open_m.group(2)
             # CommonMark: backtick fence info strings cannot contain backticks.
             if marker[0] == "~" or "`" not in info:
+                flush()
                 fence_char = marker[0]
                 fence_len = len(marker)
                 prev_blank = False
                 continue
-        kept.append(_mask_inline_code(raw))
+        cur_para.append(raw)
         prev_blank = False
-    return "\n".join(kept)
+    flush()
+    return "\n\n".join(_mask_inline_code("\n".join(p)) for p in paragraphs)
 
 
 def _has_gemini_import(text: str, target: str = "AGENTS.md") -> bool:

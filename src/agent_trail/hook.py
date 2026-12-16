@@ -1,5 +1,6 @@
-"""Session and tool hooks for coding agents: enforce reading the trail before edits, inject a
-bounded lesson digest at session start, and remind when a merged pull request has no event.
+"""Session and tool hooks for coding agents: guard against forgetting to read the trail before
+editing, inject a bounded lesson digest at session start, and remind when a merged pull
+request has no event.
 
     trail hook --agent claude       Claude Code (the plugin's hooks/hooks.json): PreToolUse,
                                     PostToolUse, Stop, PreCompact, SessionStart, SessionEnd.
@@ -13,12 +14,13 @@ bounded lesson digest at session start, and remind when a merged pull request ha
     trail hook --agent antigravity  Antigravity (.agents/hooks.json): SessionStart,
                                     PreToolUse, PostToolUse, Stop.
 
-Recall is credited ONLY after a completed, successful topical `trail recall "<words>"` (a
-successful topical search with zero matches counts; overview-only `trail recall` / `trail
-recall ""`, failed, or cancelled recalls do not), and ONLY to the repository that the recall
-actually read. Before recall, shell commands follow a conservative read-only allowlist. If
-tracking state cannot be written or no session id is provided, enforcement fails open and
-emits a one-time notice.
+This enforcement is a guard against honest mistakes (forgetting to check the trail), not a
+security boundary against evasion. Recall is credited ONLY after a completed, successful
+topical `trail recall "<words>"` (a successful topical search with zero matches counts;
+overview-only `trail recall` / `trail recall ""`, failed, or cancelled recalls do not), and
+ONLY to the repository that the recall actually read. Before recall, shell commands follow a
+simple conservative read-only allowlist (plus test runners). If tracking state cannot be
+written or no session id is provided, enforcement fails open and emits a one-time notice.
 
 It does nothing in a repository with no .trail.toml (Cursor permission hooks still emit an
 explicit `{"permission": "allow"}` so Cursor never treats an empty response as a block). It
@@ -51,8 +53,9 @@ DENY_REASON = (
     'Trail: run `trail recall "<words about your task>"` before changing files or running write commands in this repository.'
 )
 
-# Tool names that directly mutate files, per provider.
+# Tool names per provider.
 _CLAUDE_WRITE_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+_CLAUDE_SHELL_TOOLS = {"Bash", "PowerShell"}
 _CODEX_WRITE_TOOLS = {"apply_patch", "ApplyPatch", "Edit", "Write", "MultiEdit", "NotebookEdit", "write_file", "edit_file"}
 _CODEX_SHELL_TOOLS = {"Bash", "bash", "shell", "Shell", "exec_command", "ExecCommand"}
 _CURSOR_WRITE_TOOLS = {"Write", "Edit", "StrReplace", "Delete", "MultiEdit", "NotebookEdit", "WriteFile", "EditFile"}
@@ -70,18 +73,15 @@ _ANTIGRAVITY_SHELL_TOOLS = {"run_command"}
 
 # Recall output line emitted by `trail recall` for a completed topical query (matches OR 0 matches).
 _RECALL_OUTPUT_RE = re.compile(r'trail recall: (?:\d+ of \d+ matching lessons for "|nothing in .+ matches ")')
-_NONZERO_EXIT_TEXT_RE = re.compile(r"(?i)(?:process exited with code|exited with status|exit code:?)\s*[1-9]\d*")
 _PATCH_FILE_RE = re.compile(r"^\*\*\* (?:Update|Add|Delete) File:\s*(.+?)\s*$|^\*\*\* Move to:\s*(.+?)\s*$", re.M)
 
-# ---- Conservative read-only shell allowlist (used before recall) ----------------------
+# ---- Simple conservative read-only shell allowlist (used before recall) ---------------
 
 _SAFE_REDIRECT_RE = re.compile(r"(?:\d*>>?&(?:\d+|-)|(?:\d*)?>>?\s*/dev/null)")
 _ANY_REDIRECT_RE = re.compile(r"(?:>>?|&>|&>>|\|>|<>|<<)")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 
 _READONLY_SIMPLE_CMDS = {
-    "cd",
-    "pushd",
     "pwd",
     "true",
     "false",
@@ -95,8 +95,6 @@ _READONLY_SIMPLE_CMDS = {
     "hostname",
     "date",
     "printenv",
-    "test",
-    "[",
     "ls",
     "ll",
     "dir",
@@ -115,21 +113,12 @@ _READONLY_SIMPLE_CMDS = {
     "tail",
     "nl",
     "tac",
-    "less",
-    "more",
-    "bat",
     "cut",
     "tr",
-    "uniq",
     "comm",
     "diff",
     "cmp",
-    "jq",
-    "yq",
     "strings",
-    "hexdump",
-    "xxd",
-    "od",
     "shasum",
     "sha256sum",
     "md5",
@@ -169,7 +158,6 @@ _GIT_READONLY_SUBS = {
     "for-each-ref",
     "show-ref",
     "check-ignore",
-    "symbolic-ref",
     "count-objects",
     "version",
     "help",
@@ -190,6 +178,8 @@ _TRAIL_READONLY_SUBS = {
 
 _FIND_WRITE_FLAGS = {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"}
 _GH_READONLY_ACTIONS = {"view", "list", "status", "diff", "checks"}
+_RECALL_PIPE_CMDS = {"head", "tail"}
+_READ_PIPE_CMDS = {"head", "tail", "grep", "egrep", "fgrep"}
 
 
 def _has_unsafe_shell_syntax(cmd: str) -> bool:
@@ -249,10 +239,45 @@ def _has_unsafe_shell_syntax(cmd: str) -> bool:
     return bool(_ANY_REDIRECT_RE.search(cleaned))
 
 
-def _split_shell_segments(cmd: str) -> list[str] | None:
-    """Split a shell command on `&&`, `||`, `;`, `|`, and newlines outside quotes."""
-    segs: list[str] = []
+def _has_unquoted_or_doublequoted_var(cmd: str) -> bool:
+    """True when `cmd` contains shell `$VAR` expansion outside single quotes."""
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'" and not in_double:
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = not in_double
+            i += 1
+            continue
+        if ch == "$":
+            return True
+        i += 1
+    return False
+
+
+def _split_shell_ops(cmd: str) -> list[tuple[str, str]] | None:
+    """Split a shell command into `(operator_before, segment)` pairs outside quotes.
+
+    Preserves `>&` fd duplications like `2>&1` instead of treating `&` as backgrounding.
+    Returns None on unclosed quotes or backgrounding `&`.
+    """
+    segs: list[tuple[str, str]] = []
     buf: list[str] = []
+    op = ""
     in_single = False
     in_double = False
     i = 0
@@ -291,17 +316,25 @@ def _split_shell_segments(cmd: str) -> list[str] | None:
             buf.append(ch)
             i += 1
             continue
+        if ch == "&" and buf and buf[-1] == ">":
+            # Fd duplication (`2>&1`, `>&2`), not backgrounding or `&&`.
+            buf.append(ch)
+            i += 1
+            continue
         if ch in ";\n|&":
             if ch in "|&" and i + 1 < n and cmd[i + 1] == ch:
+                nxt_op = ch + ch
                 i += 2
             elif ch == "&":
-                # Backgrounding `&` is not a clean read-only chain.
-                return None
+                return None  # backgrounding `&`
             else:
+                nxt_op = ch
                 i += 1
             seg = "".join(buf).strip()
-            if seg:
-                segs.append(seg)
+            if not seg:
+                return None
+            segs.append((op, seg))
+            op = nxt_op
             buf = []
             continue
         buf.append(ch)
@@ -310,36 +343,14 @@ def _split_shell_segments(cmd: str) -> list[str] | None:
         return None
     tail = "".join(buf).strip()
     if tail:
-        segs.append(tail)
+        segs.append((op, tail))
+    elif op:
+        return None
     return segs
 
 
-def _strip_wrappers(tokens: list[str]) -> list[str]:
-    """Strip leading env assignments and read-only wrappers (`env`, `command`, `time`)."""
-    t = list(tokens)
-    while t:
-        if _ENV_ASSIGN_RE.match(t[0]):
-            t.pop(0)
-        elif t[0] in ("command", "time"):
-            t.pop(0)
-            while t and t[0].startswith("-"):
-                t.pop(0)
-        elif t[0] == "env":
-            t.pop(0)
-            while t:
-                if t[0] in ("-C", "-u") and len(t) >= 2:
-                    t = t[2:]
-                elif t[0].startswith("-") or _ENV_ASSIGN_RE.match(t[0]):
-                    t.pop(0)
-                else:
-                    break
-        else:
-            break
-    return t
-
-
 def _strip_safe_redirects(tokens: list[str]) -> list[str]:
-    """Remove benign `/dev/null` and fd redirection tokens so subcommand checks see real args."""
+    """Remove benign `2>&1` and `/dev/null` redirection tokens so subcommand checks see real args."""
     out: list[str] = []
     i = 0
     while i < len(tokens):
@@ -367,13 +378,14 @@ def _is_readonly_git(args: list[str]) -> bool:
         return True  # `git --version` / `git --help`
     sub = args[i]
     rest = args[i + 1 :]
+    if sub in ("diff", "log", "show"):
+        return not any(a == "--output" or a.startswith("--output=") for a in rest)
     if sub in _GIT_READONLY_SUBS:
         return True
     if sub == "branch":
         bad = {"-d", "-D", "-m", "-M", "-c", "-C", "-f", "--delete", "--move", "--copy", "--force", "--set-upstream-to"}
         if any(a in bad for a in rest):
             return False
-        # Listing flags only; disallow bare positional arg that creates a branch unless --list is set.
         if "--list" in rest or "-l" in rest:
             return True
         return all(a.startswith("-") for a in rest)
@@ -386,9 +398,26 @@ def _is_readonly_git(args: list[str]) -> bool:
     if sub == "stash":
         return bool(rest) and rest[0] in ("list", "show")
     if sub == "config":
-        return any(a in ("--get", "--get-all", "--list", "-l") for a in rest) and not any(
-            a in ("--unset", "--unset-all", "--add", "--replace-all") for a in rest
-        )
+        write_flags = {
+            "--unset",
+            "--unset-all",
+            "--add",
+            "--replace-all",
+            "--rename-section",
+            "--remove-section",
+            "--edit",
+            "-e",
+        }
+        if any(a in write_flags for a in rest):
+            return False
+        read_flags = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l"}
+        if any(a in read_flags for a in rest):
+            return True
+        # Single key read like `git config user.name` or `git config --global user.name` (1 positional arg).
+        scope_flags = {"--local", "--global", "--system", "--worktree", "--show-origin", "--show-scope", "--null", "-z"}
+        pos = [a for a in rest if not a.startswith("-")]
+        unknown_flags = [a for a in rest if a.startswith("-") and a not in scope_flags]
+        return not unknown_flags and len(pos) == 1
     return False
 
 
@@ -435,27 +464,21 @@ def _is_readonly_trail(args: list[str]) -> bool:
     if sub in _TRAIL_READONLY_SUBS:
         return True
     if sub == "section":
-        return not any(a == "--set" or a.startswith("--set=") for a in rest)
+        # Only exact read form (`trail section <file> <name>`): reject any flag (`--set`, `--se`, etc.).
+        return len(rest) == 2 and not any(a.startswith("-") for a in rest)
     return False
 
 
 def _is_readonly_tokens(tokens: list[str]) -> bool:
-    tokens = _strip_safe_redirects(_strip_wrappers(tokens))
+    tokens = _strip_safe_redirects(tokens)
     if not tokens:
         return True
+    if _ENV_ASSIGN_RE.match(tokens[0]):
+        return False
     prog = Path(tokens[0]).name
     args = tokens[1:]
     if prog in _READONLY_SIMPLE_CMDS:
         return True
-    if prog == "sort":
-        return not any(a == "-o" or a.startswith(("-o", "--output")) for a in args)
-    if prog == "sed":
-        return not any(a == "-i" or a.startswith("-i") or a.startswith("--in-place") for a in args)
-    if prog in ("awk", "gawk"):
-        if any(a == "-i" or a.startswith("-i") for a in args):
-            return False
-        joined = " ".join(args)
-        return ">" not in joined and "system(" not in joined
     if prog == "find":
         return not any(a in _FIND_WRITE_FLAGS for a in args)
     if prog == "git":
@@ -465,6 +488,8 @@ def _is_readonly_tokens(tokens: list[str]) -> bool:
     if prog in ("trail", "agent-trail"):
         return _is_readonly_trail(args)
     if prog in ("python", "python3"):
+        if len(args) == 1 and args[0] in ("--version", "-V", "--help", "-h"):
+            return True
         if len(args) >= 2 and args[0] == "-m":
             mod = args[1]
             if mod == "agent_trail":
@@ -497,10 +522,12 @@ def _is_readonly_tokens(tokens: list[str]) -> bool:
     if prog == "go":
         return bool(args) and args[0] in ("test", "vet")
     if prog == "uv":
-        # Strip global uv flags before `run`.
+        # Only allow `uv run [flags] <readonly>` without `--directory`/`--project` targeting outside repos.
         i = 0
         while i < len(args) and args[i].startswith("-"):
-            if args[i] in ("--directory", "--project", "--python", "--config-file"):
+            if args[i] in ("--directory", "--project") or args[i].startswith(("--directory=", "--project=")):
+                return False
+            if args[i] in ("--python", "--config-file"):
                 i += 2
             else:
                 i += 1
@@ -508,7 +535,9 @@ def _is_readonly_tokens(tokens: list[str]) -> bool:
             return False
         j = i + 1
         while j < len(args) and args[j].startswith("-"):
-            if args[j] in ("--group", "--with", "--python", "--directory", "--project", "--extra", "-p"):
+            if args[j] in ("--directory", "--project") or args[j].startswith(("--directory=", "--project=")):
+                return False
+            if args[j] in ("--group", "--with", "--python", "--extra", "-p"):
                 j += 2
             elif args[j] == "--":
                 j += 1
@@ -527,116 +556,73 @@ def _is_readonly_tokens(tokens: list[str]) -> bool:
     return False
 
 
-def is_readonly_shell(cmd: str) -> bool:
-    """Conservative read-only shell classifier used before a session has run `trail recall`.
+def _is_safe_pipe_stage(seg: str, allowed_progs: set[str]) -> bool:
+    try:
+        tokens = _strip_safe_redirects(shlex.split(seg))
+    except ValueError:
+        return False
+    if not tokens or _ENV_ASSIGN_RE.match(tokens[0]):
+        return False
+    return Path(tokens[0]).name in allowed_progs
 
-    Allows only known read-only commands, `trail` read commands, and test runners; denies
-    anything unclassified, any output redirection, heredoc, or command substitution.
+
+def is_readonly_shell(cmd: str) -> bool:
+    """Simple, conservative read-only shell check before a session has completed `trail recall`.
+
+    Allows a single read-only command (or test runner) with no control flow, except harmless
+    `2>&1` / `/dev/null` redirections and trailing `| head` / `| tail` / `| grep` pipes, plus
+    the `cd <path> && trail recall <words>` form needed to run recall itself.
     """
     if not cmd or not cmd.strip():
         return True
     if _has_unsafe_shell_syntax(cmd):
         return False
-    segs = _split_shell_segments(cmd)
-    if not segs:
+    # Allow a clean `cd <path> && trail recall <words>` so recall itself can run before unlock.
+    if recall_target_repo(cmd, Path.cwd()) is not None:
+        return True
+    ops = _split_shell_ops(cmd)
+    if not ops:
         return False
-    for seg in segs:
-        s = seg.strip()
-        while s.startswith("(") and s.endswith(")"):
-            s = s[1:-1].strip()
-        try:
-            tokens = shlex.split(s)
-        except ValueError:
-            return False
-        if not tokens or not _is_readonly_tokens(tokens):
-            return False
-    return True
+    _, first = ops[0]
+    try:
+        first_tokens = shlex.split(first)
+    except ValueError:
+        return False
+    if not first_tokens or not _is_readonly_tokens(first_tokens):
+        return False
+    return all(op == "|" and _is_safe_pipe_stage(seg, _READ_PIPE_CMDS) for op, seg in ops[1:])
 
 
-# ---- Topical recall parsing & repo attribution ----------------------------------------
+# ---- Scope A: Strict topical recall parsing & repo attribution -------------------------
 
 
-def _resolve_dir(base: Path, raw: str) -> Path | None:
-    """Resolve a shell directory argument relative to `base`; None if it uses shell variables."""
+def _resolve_dir(base: Path | None, raw: str) -> Path | None:
+    """Resolve a shell directory argument relative to `base`; None if unresolvable or uses `$`."""
     if not raw or "$" in raw or "`" in raw or raw == "-":
         return None
     p = Path(os.path.expanduser(raw))
     try:
-        return p.resolve() if p.is_absolute() else (base / p).resolve()
+        if p.is_absolute():
+            return p.resolve()
+        if base is None:
+            return None
+        return (base / p).resolve()
     except OSError:
         return None
 
 
-def _parse_topical_recall(tokens: list[str], cur_dir: Path) -> Path | None:
-    """If `tokens` is a valid topical `trail recall <words>` command, return the target directory
-    whose trail it reads; otherwise return None (overview-only, empty query, invalid flags, etc.)."""
-    tokens = _strip_safe_redirects(_strip_wrappers(tokens))
-    if not tokens:
+def _parse_plain_recall(seg: str, cur_dir: Path | None) -> Path | None:
+    """Parse a plain `trail recall <words>` segment (no env-var prefix, no `$VAR` expansion)."""
+    if _has_unquoted_or_doublequoted_var(seg):
         return None
-    target_dir = cur_dir
-    # Unwrap `uv [flags] run [flags]` or `uvx [flags]`.
+    try:
+        tokens = _strip_safe_redirects(shlex.split(seg))
+    except ValueError:
+        return None
+    if not tokens or _ENV_ASSIGN_RE.match(tokens[0]):
+        return None
     prog = Path(tokens[0]).name
     args = tokens[1:]
-    if prog == "uv":
-        i = 0
-        while i < len(args) and args[i].startswith("-"):
-            if args[i] == "--directory" and i + 1 < len(args):
-                nxt = _resolve_dir(target_dir, args[i + 1])
-                if nxt is None:
-                    return None
-                target_dir = nxt
-                i += 2
-            elif args[i].startswith("--directory="):
-                nxt = _resolve_dir(target_dir, args[i].split("=", 1)[1])
-                if nxt is None:
-                    return None
-                target_dir = nxt
-                i += 1
-            elif args[i] in ("--project", "--python", "--config-file"):
-                i += 2
-            else:
-                i += 1
-        if i >= len(args) or args[i] != "run":
-            return None
-        j = i + 1
-        while j < len(args) and args[j].startswith("-"):
-            if args[j] == "--directory" and j + 1 < len(args):
-                nxt = _resolve_dir(target_dir, args[j + 1])
-                if nxt is None:
-                    return None
-                target_dir = nxt
-                j += 2
-            elif args[j].startswith("--directory="):
-                nxt = _resolve_dir(target_dir, args[j].split("=", 1)[1])
-                if nxt is None:
-                    return None
-                target_dir = nxt
-                j += 1
-            elif args[j] in ("--group", "--with", "--python", "--project", "--extra", "-p"):
-                j += 2
-            elif args[j] == "--":
-                j += 1
-                break
-            else:
-                j += 1
-        tokens = args[j:]
-        if not tokens:
-            return None
-        prog = Path(tokens[0]).name
-        args = tokens[1:]
-    elif prog == "uvx":
-        j = 0
-        while j < len(args) and args[j].startswith("-"):
-            if args[j] in ("--from", "--with", "--python", "-p"):
-                j += 2
-            else:
-                j += 1
-        tokens = args[j:]
-        if not tokens:
-            return None
-        prog = Path(tokens[0]).name
-        args = tokens[1:]
-
     if prog in ("python", "python3"):
         if len(args) < 2 or args[0] != "-m" or args[1] != "agent_trail":
             return None
@@ -644,7 +630,7 @@ def _parse_topical_recall(tokens: list[str], cur_dir: Path) -> Path | None:
     elif prog not in ("trail", "agent-trail"):
         return None
 
-    # Parse global `trail` options before `recall`.
+    target_dir = cur_dir
     i = 0
     while i < len(args) and args[i].startswith("-"):
         if args[i] == "--root" and i + 1 < len(args):
@@ -664,7 +650,6 @@ def _parse_topical_recall(tokens: list[str], cur_dir: Path) -> Path | None:
     if i >= len(args) or args[i] != "recall":
         return None
 
-    # Parse `recall` flags and require at least one non-empty query word.
     recall_args = args[i + 1 :]
     query_words: list[str] = []
     k = 0
@@ -695,86 +680,72 @@ def _parse_topical_recall(tokens: list[str], cur_dir: Path) -> Path | None:
                     return None
                 k += 1
                 continue
-            return None  # unknown flag or --help
+            return None  # unknown flag, abbreviation, or --help
         query_words.append(a)
         k += 1
-    if not any(w.strip() for w in query_words):
+    if not any(w.strip() for w in query_words) or target_dir is None:
         return None
     return config_mod.find_root(target_dir)
 
 
-def recall_target_repo(cmd: str, default_cwd: Path) -> Path | None:
-    """If `cmd` runs a clean, topical `trail recall <words>`, return the repo root it read."""
+def recall_target_repo(cmd: str, default_cwd: Path | None) -> Path | None:
+    """Credit recall ONLY from a plain, single `trail recall <words>` command.
+
+    Allowed extras: optional leading `cd <path> &&`, optional `--root <path>`, and trailing
+    `2>&1` / `/dev/null` and `| head` / `| tail`. Anything with `||`, `;`, a pipe into
+    anything else, `$(...)`, backticks, or env-var prefixes returns None.
+    """
     if not cmd or not cmd.strip() or _has_unsafe_shell_syntax(cmd):
         return None
-    segs = _split_shell_segments(cmd)
-    if not segs:
+    ops = _split_shell_ops(cmd)
+    if not ops:
         return None
-    cur_dir = default_cwd.resolve()
-    found: Path | None = None
-    for seg in segs:
-        s = seg.strip()
-        while s.startswith("(") and s.endswith(")"):
-            s = s[1:-1].strip()
+    cur_dir = default_cwd.resolve() if default_cwd is not None else None
+    idx = 0
+    # Optional leading `cd <path> &&` (must be followed by `&&`, never `|` or `||`).
+    if len(ops) >= 2 and ops[1][0] == "&&":
         try:
-            tokens = shlex.split(s)
+            cd_tokens = shlex.split(ops[0][1])
         except ValueError:
             return None
-        if not tokens:
-            continue
-        # Handle `env -C <dir> ...` changing directory for this segment.
-        seg_dir = cur_dir
-        if tokens[0] == "env":
-            j = 1
-            while j < len(tokens):
-                if tokens[j] == "-C" and j + 1 < len(tokens):
-                    nxt = _resolve_dir(seg_dir, tokens[j + 1])
-                    if nxt is None:
-                        return None
-                    seg_dir = nxt
-                    j += 2
-                elif tokens[j] == "-u" and j + 1 < len(tokens):
-                    j += 2
-                elif tokens[j].startswith("-") or _ENV_ASSIGN_RE.match(tokens[j]):
-                    j += 1
-                else:
-                    break
-        stripped = _strip_wrappers(tokens)
-        if not stripped:
-            continue
-        if stripped[0] in ("cd", "pushd"):
-            if len(stripped) < 2:
-                return None
-            nxt = _resolve_dir(cur_dir, stripped[1])
-            if nxt is None:
-                return None
-            cur_dir = nxt
-            continue
-        recalled = _parse_topical_recall(tokens, seg_dir)
-        if recalled is not None:
-            found = recalled
-    return found
+        if len(cd_tokens) != 2 or cd_tokens[0] != "cd":
+            return None
+        nxt = _resolve_dir(cur_dir, cd_tokens[1])
+        if nxt is None:
+            return None
+        cur_dir = nxt
+        idx = 1
+    recall_seg = ops[idx][1]
+    recalled = _parse_plain_recall(recall_seg, cur_dir)
+    if recalled is None:
+        return None
+    # Any trailing segments must be `| head` or `| tail` only.
+    for op, seg in ops[idx + 1 :]:
+        if op != "|" or not _is_safe_pipe_stage(seg, _RECALL_PIPE_CMDS):
+            return None
+    return recalled
 
 
 def _extract_response_text(data: dict[str, Any]) -> str:
-    """Pull output text from a post-tool hook payload (Claude, Codex, Cursor, Gemini)."""
+    """Pull output text from a post-tool hook payload (Claude, Codex, Cursor, Gemini, Antigravity)."""
     parts: list[str] = []
-    tr = data.get("tool_response")
-    if isinstance(tr, str):
-        parts.append(tr)
-    elif isinstance(tr, dict):
-        for key in ("stdout", "output", "content", "llmContent", "returnDisplay"):
-            v = tr.get(key)
-            if isinstance(v, str) and v:
-                parts.append(v)
+    for top_key in ("tool_response", "result", "toolResult"):
+        val = data.get(top_key)
+        if isinstance(val, str) and val:
+            parts.append(val)
+        elif isinstance(val, dict):
+            for key in ("stdout", "output", "content", "llmContent", "returnDisplay", "text"):
+                v = val.get(key)
+                if isinstance(v, str) and v:
+                    parts.append(v)
     out = data.get("output")
     if isinstance(out, str) and out:
         parts.append(out)
     return "\n".join(parts)
 
 
-def _post_tool_recall_succeeded(data: dict[str, Any], agent: str) -> bool:
-    """True when a post-tool hook payload indicates a completed, successful topical recall."""
+def _post_tool_recall_succeeded(data: dict[str, Any]) -> bool:
+    """True when a post-tool payload reports exit 0 / no error AND topical recall output."""
     if data.get("error") or data.get("is_error") is True or data.get("isError") is True or data.get("interrupted") is True:
         return False
     status = str(data.get("status") or "").lower()
@@ -784,19 +755,17 @@ def _post_tool_recall_succeeded(data: dict[str, Any], agent: str) -> bool:
         val = data.get(key)
         if val is not None and val != 0:
             return False
-    tr = data.get("tool_response")
-    if isinstance(tr, dict):
-        if tr.get("error") or tr.get("is_error") is True or tr.get("isError") is True or tr.get("interrupted") is True:
-            return False
-        for key in ("exit_code", "exitCode", "return_code", "returnCode", "returncode"):
-            val = tr.get(key)
-            if val is not None and val != 0:
+    for container_key in ("tool_response", "result", "toolResult"):
+        tr = data.get(container_key)
+        if isinstance(tr, dict):
+            if tr.get("error") or tr.get("is_error") is True or tr.get("isError") is True or tr.get("interrupted") is True:
                 return False
-    # Antigravity PostToolUse never receives tool stdout by spec; absent `error` means exit 0.
-    if agent == "antigravity":
-        return True
+            for key in ("exit_code", "exitCode", "return_code", "returnCode", "returncode"):
+                val = tr.get(key)
+                if val is not None and val != 0:
+                    return False
     text = _extract_response_text(data)
-    if not text or _NONZERO_EXIT_TEXT_RE.search(text):
+    if not text:
         return False
     return bool(_RECALL_OUTPUT_RE.search(text))
 
@@ -841,6 +810,23 @@ def _fail_open_notice(reason: str, repo: Path, session: str, deadline: float | N
         f"Trail: recall enforcement is disabled because state directory {R.STATE_DIR} is not writable (failing open).",
         prefer_state_dir=False,
     )
+
+
+def _session_id(data: dict[str, Any], *keys: str) -> str:
+    """Extract a non-empty string session id; JSON null or whitespace yields ''."""
+    for k in keys:
+        v = data.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return ""
+
+
+def _call_id(data: dict[str, Any]) -> str:
+    for k in ("tool_use_id", "tool_call_id", "call_id", "generation_id", "id"):
+        v = data.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return ""
 
 
 # ---- Claude Code: the transcript -------------------------------------------------------
@@ -891,12 +877,14 @@ def merge_commands(paths: list[Path], deadline: float | None = None) -> set[int]
     return found
 
 
-def transcript_has_recall_for_repo(
-    paths: list[Path], target_repo: Path, default_cwd: Path, deadline: float | None = None
-) -> bool:
-    """True when the transcript has a completed, non-error topical `trail recall` that read `target_repo`."""
+def transcript_has_recall_for_repo(paths: list[Path], target_repo: Path, deadline: float | None = None) -> bool:
+    """True when the transcript has a completed, non-error topical `trail recall` that read `target_repo`.
+
+    A transcript pair without a recorded `cwd` cannot unlock a repo unless the command itself
+    specifies an absolute `--root` or `cd /abs/path`.
+    """
     want_key = R.repo_key(target_repo, deadline=deadline)
-    uses: dict[str, tuple[str, Path]] = {}  # tool_use_id -> (command, cwd)
+    uses: dict[str, tuple[str, Path | None]] = {}  # tool_use_id -> (command, recorded_cwd)
     completed: list[tuple[str, str]] = []  # (tool_use_id, result_text)
     for p in paths:
         if deadline is not None and time.monotonic() >= deadline:
@@ -910,7 +898,8 @@ def transcript_has_recall_for_repo(
                         rec = json.loads(line)
                     except ValueError:
                         continue
-                    rec_cwd = Path(str(rec["cwd"])) if rec.get("cwd") else default_cwd
+                    raw_cwd = rec.get("cwd")
+                    rec_cwd = Path(raw_cwd) if isinstance(raw_cwd, str) and raw_cwd.strip() else None
                     for block in (rec.get("message") or {}).get("content") or []:
                         if not isinstance(block, dict):
                             continue
@@ -932,7 +921,7 @@ def transcript_has_recall_for_repo(
     for tid, text in completed:
         if tid not in uses:
             continue
-        if _NONZERO_EXIT_TEXT_RE.search(text) or not _RECALL_OUTPUT_RE.search(text):
+        if not _RECALL_OUTPUT_RE.search(text):
             continue
         cmd, cmd_cwd = uses[tid]
         recalled_repo = recall_target_repo(cmd, cmd_cwd)
@@ -976,7 +965,6 @@ def _format_earlier_reminder(left: list[tuple[str, list[int]]], limit: int) -> s
         omitted = total - len(kept)
         more = f"; (+{omitted} more)" if omitted > 0 else ""
         return f"{prefix}{'; '.join(kept)}{more}{suffix}"
-    # Fallback: fit as many PR numbers from the first session as fit within `limit`.
     first_s, first_prs = left[0]
     total_prs = sum(len(p) for _, p in left)
     pr_tokens: list[str] = []
@@ -1086,6 +1074,26 @@ def _existing_dir(p: Path) -> Path:
     return cur
 
 
+def _tool_dir_override(data: dict[str, Any], base_cwd: Path) -> Path | None:
+    """Extract an explicit working-directory override from tool arguments (e.g. Gemini `dir_path`)."""
+    ti = data.get("tool_input")
+    tc = data.get("toolCall")
+    args: dict[str, Any] | None = None
+    if isinstance(ti, dict):
+        args = ti
+    elif isinstance(tc, dict) and isinstance(tc.get("args"), dict):
+        args = tc["args"]
+    if args is None:
+        return None
+    for key in ("dir_path", "workdir", "cwd", "directory"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            resolved = _resolve_dir(base_cwd, val.strip())
+            if resolved is not None:
+                return resolved
+    return None
+
+
 def _extract_edit_repos(data: dict[str, Any], cwd: Path) -> list[Path]:
     """Resolve the repository root(s) targeted by a file-editing tool's arguments."""
     raw_paths: list[str] = []
@@ -1104,7 +1112,8 @@ def _extract_edit_repos(data: dict[str, Any], cwd: Path) -> list[Path]:
             val = args.get(key)
             if isinstance(val, str) and val.strip():
                 raw_paths.append(val.strip())
-        for key in ("input", "patch", "diff"):
+        # Codex `apply_patch` passes patch text in `tool_input.command` (or `input`/`patch`/`diff`).
+        for key in ("command", "input", "patch", "diff"):
             val = args.get(key)
             if isinstance(val, str):
                 for m in _PATCH_FILE_RE.finditer(val):
@@ -1121,28 +1130,88 @@ def _extract_edit_repos(data: dict[str, Any], cwd: Path) -> list[Path]:
     return repos
 
 
-def _shell_target_repos(cmd: str, default_repo: Path, cwd: Path) -> list[Path]:
-    """Return default_repo plus any other repo roots entered via `cd` / `pushd` in `cmd`."""
-    repos: list[Path] = [default_repo]
-    segs = _split_shell_segments(cmd)
-    if not segs:
+def _shell_target_repos(data: dict[str, Any], cmd: str, default_repo: Path, cwd: Path) -> list[Path]:
+    """Return every repository targeted by a shell command (`cwd`, `tool_input.dir_path`,
+    `cd`/`pushd`, `env -C`/`--chdir`, `uv --directory`/`--project`, `git -C`)."""
+    repos: list[Path] = []
+
+    def add_dir(d: Path) -> None:
+        r = config_mod.find_root(_existing_dir(d))
+        if r not in repos:
+            repos.append(r)
+
+    override = _tool_dir_override(data, cwd)
+    base_dir = override if override is not None else cwd
+    if override is not None:
+        add_dir(override)
+    if default_repo not in repos:
+        repos.append(default_repo)
+
+    ops = _split_shell_ops(cmd)
+    if not ops:
         return repos
-    cur_dir = cwd.resolve()
-    for seg in segs:
+    cur_dir = base_dir.resolve()
+    for _, seg in ops:
         s = seg.strip()
         while s.startswith("(") and s.endswith(")"):
             s = s[1:-1].strip()
         try:
-            tokens = _strip_wrappers(shlex.split(s))
+            tokens = shlex.split(s)
         except ValueError:
             continue
-        if len(tokens) >= 2 and tokens[0] in ("cd", "pushd"):
+        # Drop leading VAR=val assignments when scanning for directory-changing flags.
+        while tokens and _ENV_ASSIGN_RE.match(tokens[0]):
+            tokens.pop(0)
+        if not tokens:
+            continue
+        prog = Path(tokens[0]).name
+        if prog in ("cd", "pushd") and len(tokens) >= 2:
             nxt = _resolve_dir(cur_dir, tokens[1])
             if nxt is not None:
                 cur_dir = nxt
-                r = config_mod.find_root(cur_dir)
-                if r not in repos:
-                    repos.append(r)
+                add_dir(nxt)
+            continue
+        # Scan for `env -C / --chdir`, `uv --directory / --project`, `git -C`.
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            p = Path(tok).name
+            if p == "env":
+                j = i + 1
+                while j < len(tokens):
+                    if tokens[j] in ("-C", "--chdir") and j + 1 < len(tokens):
+                        nxt = _resolve_dir(cur_dir, tokens[j + 1])
+                        if nxt is not None:
+                            add_dir(nxt)
+                        j += 2
+                    elif tokens[j].startswith("--chdir="):
+                        nxt = _resolve_dir(cur_dir, tokens[j].split("=", 1)[1])
+                        if nxt is not None:
+                            add_dir(nxt)
+                        j += 1
+                    elif tokens[j].startswith("-") or _ENV_ASSIGN_RE.match(tokens[j]):
+                        j += 1
+                    else:
+                        break
+            elif p == "uv":
+                j = i + 1
+                while j < len(tokens):
+                    if tokens[j] in ("--directory", "--project") and j + 1 < len(tokens):
+                        nxt = _resolve_dir(cur_dir, tokens[j + 1])
+                        if nxt is not None:
+                            add_dir(nxt)
+                        j += 2
+                    elif tokens[j].startswith(("--directory=", "--project=")):
+                        nxt = _resolve_dir(cur_dir, tokens[j].split("=", 1)[1])
+                        if nxt is not None:
+                            add_dir(nxt)
+                        j += 1
+                    j += 1
+            elif p == "git" and i + 2 < len(tokens) and tokens[i + 1] == "-C":
+                nxt = _resolve_dir(cur_dir, tokens[i + 2])
+                if nxt is not None:
+                    add_dir(nxt)
+            i += 1
     return repos
 
 
@@ -1171,7 +1240,7 @@ def _check_pre_tool(
     if is_shell:
         if is_readonly_shell(cmd):
             return False, ""
-        shell_roots = _shell_target_repos(cmd, default_repo, cwd)
+        shell_roots = _shell_target_repos(data, cmd, default_repo, cwd)
         target_repos = [(r, default_cfg if r == default_repo else config_mod.load(r)) for r in shell_roots]
     elif tool_name in write_tools:
         edit_roots = _extract_edit_repos(data, cwd)
@@ -1189,7 +1258,7 @@ def _check_pre_tool(
             return False, _fail_open_notice("no_session", target_repo, session, deadline=deadline)
         if R.has_recalled(target_repo, session, deadline=deadline):
             continue
-        if transcript_paths and transcript_has_recall_for_repo(transcript_paths, target_repo, cwd, deadline=deadline):
+        if transcript_paths and transcript_has_recall_for_repo(transcript_paths, target_repo, deadline=deadline):
             if not R.record_recall(target_repo, session, deadline=deadline):
                 return False, _fail_open_notice("unwritable", target_repo, session, deadline=deadline)
             continue
@@ -1202,15 +1271,18 @@ def _check_pre_tool(
 def _record_shell_post(
     data: dict[str, Any],
     default_repo: Path,
-    cwd: Path,
+    cwd: Path | None,
     session: str,
     cmd: str,
-    agent: str,
+    *,
+    emit_notice: bool = True,
     deadline: float | None = None,
 ) -> str:
     """Record `gh pr merge` and completed, successful topical `trail recall` from a shell tool.
 
-    Returns a one-time fail-open warning if a valid recall succeeded but could not be stored.
+    When `emit_notice` is False (for post-tool schemas that cannot display a message to the
+    user/agent, such as Cursor `afterShellExecution` and Antigravity `PostToolUse`), does NOT
+    consume the one-time fail-open warning so the next pre-tool call shows it instead.
     """
     if not cmd:
         return ""
@@ -1220,18 +1292,23 @@ def _record_shell_post(
             R.record_merges(default_repo, session, merges, deadline=deadline)
         except OSError:
             pass
-    recalled_repo = recall_target_repo(cmd, cwd)
+    eff_cwd = cwd
+    if eff_cwd is not None:
+        override = _tool_dir_override(data, eff_cwd)
+        if override is not None:
+            eff_cwd = override
+    recalled_repo = recall_target_repo(cmd, eff_cwd)
     if recalled_repo is None:
         return ""
-    if not _post_tool_recall_succeeded(data, agent):
+    if not _post_tool_recall_succeeded(data):
         return ""
     recalled_cfg = config_mod.load(recalled_repo)
     if not recalled_cfg.found:
         return ""
     if not session:
-        return _fail_open_notice("no_session", recalled_repo, session, deadline=deadline)
+        return _fail_open_notice("no_session", recalled_repo, session, deadline=deadline) if emit_notice else ""
     if not R.record_recall(recalled_repo, session, deadline=deadline):
-        return _fail_open_notice("unwritable", recalled_repo, session, deadline=deadline)
+        return _fail_open_notice("unwritable", recalled_repo, session, deadline=deadline) if emit_notice else ""
     return ""
 
 
@@ -1287,11 +1364,11 @@ def handle(
 
 
 def _claude(data: dict[str, Any], repo: Path, cfg: Config, cwd: Path, event: str, deadline: float) -> dict[str, Any] | None:
-    session = str(data.get("session_id", ""))
-    tp = str(data.get("transcript_path", ""))
+    session = _session_id(data, "session_id")
+    tp = str(data.get("transcript_path") or "")
     if event == "PreToolUse":
-        tool_name = str(data.get("tool_name", ""))
-        cmd = _command(data) if tool_name == "Bash" else ""
+        tool_name = str(data.get("tool_name") or "")
+        cmd = _command(data) if tool_name in _CLAUDE_SHELL_TOOLS else ""
         tpaths = transcripts(Path(tp)) if tp else None
         deny, notice = _check_pre_tool(
             data,
@@ -1302,7 +1379,7 @@ def _claude(data: dict[str, Any], repo: Path, cfg: Config, cwd: Path, event: str
             tool_name,
             cmd,
             _CLAUDE_WRITE_TOOLS,
-            {"Bash"},
+            _CLAUDE_SHELL_TOOLS,
             transcript_paths=tpaths,
             deadline=deadline,
         )
@@ -1316,7 +1393,7 @@ def _claude(data: dict[str, Any], repo: Path, cfg: Config, cwd: Path, event: str
             }
         return {"systemMessage": notice} if notice else None
     if event == "PostToolUse":
-        notice = _record_shell_post(data, repo, cwd, session, _command(data), "claude", deadline=deadline)
+        notice = _record_shell_post(data, repo, cwd, session, _command(data), emit_notice=True, deadline=deadline)
         return {"systemMessage": notice} if notice else None
     if not cfg.found:
         return None
@@ -1349,9 +1426,9 @@ def _claude(data: dict[str, Any], repo: Path, cfg: Config, cwd: Path, event: str
 
 
 def _codex(data: dict[str, Any], repo: Path, cfg: Config, cwd: Path, event: str, deadline: float) -> dict[str, Any] | None:
-    session = str(data.get("session_id", ""))
+    session = _session_id(data, "session_id")
     if event == "PreToolUse":
-        tool_name = str(data.get("tool_name", ""))
+        tool_name = str(data.get("tool_name") or "")
         cmd = _command(data) if tool_name in _CODEX_SHELL_TOOLS else ""
         deny, notice = _check_pre_tool(
             data, repo, cfg, cwd, session, tool_name, cmd, _CODEX_WRITE_TOOLS, _CODEX_SHELL_TOOLS, deadline=deadline
@@ -1366,7 +1443,7 @@ def _codex(data: dict[str, Any], repo: Path, cfg: Config, cwd: Path, event: str,
             }
         return {"systemMessage": notice} if notice else None
     if event == "PostToolUse":
-        notice = _record_shell_post(data, repo, cwd, session, _command(data), "codex", deadline=deadline)
+        notice = _record_shell_post(data, repo, cwd, session, _command(data), emit_notice=True, deadline=deadline)
         return {"systemMessage": notice} if notice else None
     if not cfg.found:
         return None
@@ -1401,10 +1478,13 @@ def _codex(data: dict[str, Any], repo: Path, cfg: Config, cwd: Path, event: str,
 
 
 def _cursor(data: dict[str, Any], repo: Path, cfg: Config, cwd: Path, event: str, deadline: float) -> dict[str, Any]:
-    session = str(data.get("conversation_id") or data.get("session_id") or "")
+    session = _session_id(data, "conversation_id", "session_id")
+    cid = _call_id(data)
     if event == "preToolUse":
-        tool_name = str(data.get("tool_name", ""))
+        tool_name = str(data.get("tool_name") or "")
         cmd = _command(data) if tool_name in _CURSOR_SHELL_TOOLS else ""
+        if tool_name in _CURSOR_SHELL_TOOLS and session and cid:
+            R.record_pending_cwd(session, cid, cwd)
         deny, notice = _check_pre_tool(
             data, repo, cfg, cwd, session, tool_name, cmd, _CURSOR_WRITE_TOOLS, _CURSOR_SHELL_TOOLS, deadline=deadline
         )
@@ -1417,6 +1497,8 @@ def _cursor(data: dict[str, Any], repo: Path, cfg: Config, cwd: Path, event: str
         return {"permission": "allow", "user_message": notice} if notice else {"permission": "allow"}
     if event == "beforeShellExecution":
         cmd = _command(data)
+        if session and cid:
+            R.record_pending_cwd(session, cid, cwd)
         deny, notice = _check_pre_tool(data, repo, cfg, cwd, session, "Shell", cmd, set(), {"Shell"}, deadline=deadline)
         if deny:
             return {
@@ -1426,7 +1508,14 @@ def _cursor(data: dict[str, Any], repo: Path, cfg: Config, cwd: Path, event: str
             }
         return {"permission": "allow", "user_message": notice} if notice else {"permission": "allow"}
     if event == "afterShellExecution":
-        _record_shell_post(data, repo, cwd, session, _command(data), "cursor", deadline=deadline)
+        raw_cwd = data.get("cwd")
+        post_cwd: Path | None
+        if isinstance(raw_cwd, str) and raw_cwd.strip():
+            post_cwd = Path(raw_cwd).resolve()
+        else:
+            # No cwd on afterShellExecution: tie to the matching pre-hook's cwd (if any); untied -> no credit.
+            post_cwd = R.pop_pending_cwd(session, cid)
+        _record_shell_post(data, repo, post_cwd, session, _command(data), emit_notice=False, deadline=deadline)
         return {}
     if not cfg.found:
         return {}
@@ -1446,9 +1535,9 @@ def _cursor(data: dict[str, Any], repo: Path, cfg: Config, cwd: Path, event: str
 
 
 def _gemini(data: dict[str, Any], repo: Path, cfg: Config, cwd: Path, event: str, deadline: float) -> dict[str, Any]:
-    session = str(data.get("session_id", ""))
+    session = _session_id(data, "session_id")
     if event == "BeforeTool":
-        tool_name = str(data.get("tool_name", ""))
+        tool_name = str(data.get("tool_name") or "")
         cmd = _command(data) if tool_name in _GEMINI_SHELL_TOOLS else ""
         deny, notice = _check_pre_tool(
             data, repo, cfg, cwd, session, tool_name, cmd, _GEMINI_WRITE_TOOLS, _GEMINI_SHELL_TOOLS, deadline=deadline
@@ -1457,7 +1546,7 @@ def _gemini(data: dict[str, Any], repo: Path, cfg: Config, cwd: Path, event: str
             return {"decision": "deny", "reason": DENY_REASON}
         return {"systemMessage": notice} if notice else {}
     if event == "AfterTool":
-        notice = _record_shell_post(data, repo, cwd, session, _command(data), "gemini", deadline=deadline)
+        notice = _record_shell_post(data, repo, cwd, session, _command(data), emit_notice=True, deadline=deadline)
         return {"systemMessage": notice} if notice else {}
     if not cfg.found:
         return {}
@@ -1486,10 +1575,10 @@ def _gemini(data: dict[str, Any], repo: Path, cfg: Config, cwd: Path, event: str
 
 
 def _antigravity(data: dict[str, Any], repo: Path, cfg: Config, cwd: Path, event: str, deadline: float) -> dict[str, Any]:
-    session = str(data.get("conversationId") or data.get("session_id") or "")
+    session = _session_id(data, "conversationId", "session_id")
     if event == "PreToolUse":
         tc = data.get("toolCall")
-        tool_name = str(tc.get("name", "")) if isinstance(tc, dict) else str(data.get("tool_name", ""))
+        tool_name = str(tc.get("name") or "") if isinstance(tc, dict) else str(data.get("tool_name") or "")
         cmd = _command(data) if tool_name in _ANTIGRAVITY_SHELL_TOOLS else ""
         deny, notice = _check_pre_tool(
             data, repo, cfg, cwd, session, tool_name, cmd, _ANTIGRAVITY_WRITE_TOOLS, _ANTIGRAVITY_SHELL_TOOLS, deadline=deadline
@@ -1498,7 +1587,7 @@ def _antigravity(data: dict[str, Any], repo: Path, cfg: Config, cwd: Path, event
             return {"decision": "deny", "reason": DENY_REASON}
         return {"decision": "allow", "reason": notice} if notice else {}
     if event == "PostToolUse":
-        _record_shell_post(data, repo, cwd, session, _command(data), "antigravity", deadline=deadline)
+        _record_shell_post(data, repo, cwd, session, _command(data), emit_notice=False, deadline=deadline)
         return {}
     if not cfg.found:
         return {}
