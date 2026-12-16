@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import math
 import re
+import time
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -197,6 +198,8 @@ def recall(cfg: Config, query: str, limit: int = 12, everything: bool = False) -
 
 # ---- session-start digest -------------------------------------------------------------
 
+MAX_DIGEST_EVENTS = 30  # before the first snapshot, read at most this many newest event files
+
 
 def _index_dates(index_body: str, cfg: Config) -> dict[str, tuple[str, int]]:
     """Map each citation (`#N`, `iN`, event stem) found in a snapshot's Index table to (date, row)."""
@@ -268,62 +271,116 @@ def _event_first_line(doc: core.Doc) -> str:
 
 
 def _pack_digest(header: str, entries: list[str], limit: int) -> str:
-    """Join header + as many entries as fit in `limit` characters, with a short footer when clipped."""
-    if limit <= 0 or not entries:
+    """Join header + whole entries that fit in `limit` characters, never cutting an entry."""
+    if limit <= 0 or not entries or len(header) > limit:
         return ""
-    if len(header) >= limit:
-        return header[:limit]
     lines = [header]
     used = len(header)
     included = 0
     total = len(entries)
-    for idx, entry in enumerate(entries):
-        rem = total - (idx + 1)
-        footer = f'\n({rem} more; run `trail recall "<topic>"`)' if rem > 0 else ""
+    for entry in entries:
+        remaining_after = total - included - 1
+        footer = f'\n({remaining_after} more; run `trail recall "<topic>"`)' if remaining_after > 0 else ""
         if used + 1 + len(entry) + len(footer) <= limit:
             lines.append(entry)
             used += 1 + len(entry)
             included += 1
-            continue
-        if included == 0:
-            rem0 = total - 1
-            footer0 = f'\n({rem0} more; run `trail recall "<topic>"`)' if rem0 > 0 else ""
-            avail = limit - used - 1 - len(footer0)
-            if avail >= 10:
-                lines.append(entry[: avail - 1].rstrip() + "…")
-                if footer0:
-                    lines.append(footer0.lstrip("\n"))
-            else:
-                # Try without footer if the limit is very small
-                avail_no_footer = limit - used - 1
-                if avail_no_footer >= 10:
-                    lines.append(entry[: avail_no_footer - 1].rstrip() + "…")
-        else:
-            rem_final = total - included
-            footer_final = f'({rem_final} more; run `trail recall "<topic>"`)'
-            if used + 1 + len(footer_final) <= limit:
-                lines.append(footer_final)
-        break
+    if included == 0:
+        return ""
+    omitted = total - included
+    if omitted > 0:
+        footer_line = f'({omitted} more; run `trail recall "<topic>"`)'
+        if used + 1 + len(footer_line) <= limit:
+            lines.append(footer_line)
     return "\n".join(lines)
 
 
-def digest(cfg: Config, max_chars: int | None = None) -> str:
+def _newest_event_paths(cfg: Config, max_events: int = MAX_DIGEST_EVENTS) -> list[Path]:
+    """Select at most `max_events` newest event files by filename without reading their contents."""
+    base = cfg.root / cfg.events
+    if not base.is_dir() or max_events <= 0:
+        return []
+    file_re = cfg.file_re
+    prs: list[tuple[int, str, Path]] = []
+    days: list[tuple[str, str, Path]] = []
+    issues: list[tuple[int, str, Path]] = []
+    others: list[tuple[str, Path]] = []
+    for p in base.rglob("*.md"):
+        if p.name.lower() == "readme.md":
+            continue
+        m = file_re.match(p.name)
+        if m:
+            if m.group("pr"):
+                prs.append((int(m.group("pr")), p.name, p))
+            elif m.group("day"):
+                days.append((m.group("day"), p.name, p))
+            elif m.group("issue"):
+                issues.append((int(m.group("issue")), p.name, p))
+            else:
+                others.append((p.name, p))
+        else:
+            others.append((p.name, p))
+    prs.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    days.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    issues.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    others.sort(key=lambda x: x[0], reverse=True)
+    buckets = [
+        [p for _, _, p in prs],
+        [p for _, _, p in days],
+        [p for _, _, p in issues],
+        [p for _, p in others],
+    ]
+    # Take the newest from each bucket (biasing toward PR events) up to max_events without
+    # letting a large PR backlog starve newer day/issue events.
+    out: list[Path] = []
+    seen: set[Path] = set()
+    quotas = [max(1, max_events * 2 // 3), max(1, max_events // 6), max(1, max_events // 6), max_events]
+    for bucket, quota in zip(buckets, quotas):
+        for p in bucket[:quota]:
+            if len(out) >= max_events:
+                return out
+            if p not in seen:
+                seen.add(p)
+                out.append(p)
+    # Fill any remaining capacity from buckets that still have items.
+    for bucket in buckets:
+        for p in bucket:
+            if len(out) >= max_events:
+                return out
+            if p not in seen:
+                seen.add(p)
+                out.append(p)
+    return out
+
+
+def digest(
+    cfg: Config,
+    max_chars: int | None = None,
+    *,
+    deadline: float | None = None,
+    max_events: int = MAX_DIGEST_EVENTS,
+) -> str:
     """A short, bounded digest of the trail's lessons for SessionStart hooks.
 
     Uses the current snapshot's lesson items when a current snapshot exists (most-cited and
-    newest first); before the first snapshot, uses the newest events' titles and first lines.
-    Returns "" when disabled (`max_chars <= 0`) or when the trail has no lessons yet.
+    newest first); before the first snapshot, reads only the newest `max_events` events'
+    titles and first lines. Every source document is scanned with `core.scan_text`; any
+    document that fails secret or policy checks is left out of the digest.
+    Returns "" when disabled (`max_chars <= 0`) or when the trail has no clean lessons yet.
     """
     limit = cfg.digest_chars if max_chars is None else max_chars
-    if limit <= 0:
+    if limit <= 0 or (deadline is not None and time.monotonic() >= deadline):
         return ""
     cur = cfg.root / cfg.current
     if cur.is_file():
+        items: list[Item] = []
+        doc: core.Doc | None = None
         try:
             text = cur.read_text(encoding="utf-8")
-            doc = core.parse(cfg.current, text)
-            items = snapshot_items(cfg.current, text)
-        except (OSError, core.TrailError):
+            if not core.scan_text(cfg.current, text, cfg):
+                doc = core.parse(cfg.current, text)
+                items = snapshot_items(cfg.current, text)
+        except (OSError, UnicodeError, core.TrailError):
             items = []
             doc = None
         if items and doc is not None:
@@ -335,16 +392,22 @@ def digest(cfg: Config, max_chars: int | None = None) -> str:
             )
             entries = [f"- [{it.label()}] {it.text}" for _, it in ranked]
             return _pack_digest(f"Trail digest ({cfg.current}; newest & most-cited):", entries, limit)
-    events = _event_files(cfg)
-    if not events:
+    paths = _newest_event_paths(cfg, max_events=max_events)
+    if not paths:
         return ""
     parsed: list[tuple[tuple[str, int, str], str]] = []
-    for path, text in events.items():
+    for p in paths:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        rel = p.relative_to(cfg.root).as_posix()
         try:
-            doc = core.parse(path, text)
-        except core.TrailError:
+            text = p.read_text(encoding="utf-8")
+            if core.scan_text(rel, text, cfg):
+                continue
+            doc = core.parse(rel, text)
+        except (OSError, UnicodeError, core.TrailError):
             continue
-        stem = Path(path).stem
+        stem = p.stem
         date = str(doc.meta.get("date", ""))
         pr = doc.meta.get("pr")
         issue = doc.meta.get("issue")

@@ -43,6 +43,9 @@ class Config:
     budget: int = 40000  # characters in the newest snapshot's lessons (~10k tokens); 0: no limit
     # [hooks]
     digest_chars: int = 3000  # characters of lessons injected at SessionStart; 0: off
+    reminder_chars: int = 1000  # max characters for the SessionStart missing-event reminder; 0: off
+    require_recall: bool = True  # block file-changing tools until this session has run `trail recall`
+    timeout: int = 5  # overall hook time budget in seconds
     # [checks]
     default_secrets: bool = True
     extra_secrets: tuple[str, ...] = ()
@@ -120,7 +123,7 @@ _SCHEMA: dict[str, dict[str, type]] = {
     "git": {"remote": str, "main_branch": str},
     "events": {"pr_digits": int, "issue_prefix": str, "day_prefix": str, "missing_after": int},
     "snapshots": {"tag_prefix": str, "after_tag": str, "budget": int},
-    "hooks": {"digest_chars": int},
+    "hooks": {"digest_chars": int, "reminder_chars": int, "require_recall": bool, "timeout": int},
     "checks": {"default_secrets": bool, "extra_secrets": list, "owner_quotes": bool},
     "trail_only": {"paths": list},
 }
@@ -190,6 +193,10 @@ def _validate(cfg: Config) -> None:
         raise ConfigError(f"{CONFIG_NAME}: snapshots.after_tag must be {cfg.tag_prefix}X.Y.Z")
     if cfg.digest_chars < 0:
         raise ConfigError(f"{CONFIG_NAME}: hooks.digest_chars must be 0 (off) or more")
+    if cfg.reminder_chars < 0:
+        raise ConfigError(f"{CONFIG_NAME}: hooks.reminder_chars must be 0 (off) or more")
+    if cfg.timeout < 1:
+        raise ConfigError(f"{CONFIG_NAME}: hooks.timeout must be 1 or more")
     for rx in cfg.extra_secrets:
         try:
             re.compile(rx)
@@ -233,7 +240,10 @@ budget = 40000       # characters in the newest snapshot's four lesson sections 
                      # session compresses them. 0: no limit
 
 [hooks]
-digest_chars = 3000  # characters of recent & most-cited lessons injected at SessionStart; 0: off
+digest_chars = 3000    # characters of recent & most-cited lessons injected at SessionStart; 0: off
+reminder_chars = 1000  # max characters for the SessionStart missing-event reminder; 0: off
+require_recall = true  # block file-changing tools until the session has run `trail recall`
+timeout = 5            # overall hook time budget in seconds
 
 [checks]
 default_secrets = true   # refuse tokens, keys, passwords and URLs with passwords

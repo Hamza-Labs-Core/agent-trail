@@ -42,8 +42,13 @@ def state_dir() -> Path:
 STATE_DIR = state_dir()
 
 
-def git(repo: Path, *args: str, timeout: float = 20) -> str:
-    """git's output, or "" when it fails or runs out of time."""
+def git(repo: Path, *args: str, timeout: float = 20, deadline: float | None = None) -> str:
+    """git's output, or "" when it fails, runs out of time, or the deadline has passed."""
+    if deadline is not None:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return ""
+        timeout = min(timeout, rem)
     try:
         r = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, timeout=timeout)
     except (subprocess.TimeoutExpired, OSError):
@@ -51,9 +56,9 @@ def git(repo: Path, *args: str, timeout: float = 20) -> str:
     return r.stdout if r.returncode == 0 else ""
 
 
-def repo_key(repo: Path) -> str:
+def repo_key(repo: Path, deadline: float | None = None) -> str:
     """One name for a repository across its worktrees: its common git dir."""
-    common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir", timeout=5).strip()
+    common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir", timeout=5, deadline=deadline).strip()
     return common or str(repo.resolve())
 
 
@@ -69,21 +74,23 @@ def merge_numbers(command: str) -> set[int]:
 # ---- git: what main has, what the events cover ------------------------------------------
 
 
-def fetch_main(repo: Path, cfg: Config) -> None:
+def fetch_main(repo: Path, cfg: Config, deadline: float | None = None) -> None:
+    if deadline is not None and deadline <= time.monotonic():
+        return
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    stamp = STATE_DIR / f"last-fetch-{_key(repo_key(repo))}"
+    stamp = STATE_DIR / f"last-fetch-{_key(repo_key(repo, deadline=deadline))}"
     try:
         if time.time() - stamp.stat().st_mtime < FETCH_EVERY:
             return
     except OSError:
         pass
     stamp.touch()  # first: a fetch that hangs is not tried again at every stop
-    git(repo, "fetch", "-q", cfg.remote, cfg.main_branch, timeout=15)
+    git(repo, "fetch", "-q", cfg.remote, cfg.main_branch, timeout=15, deadline=deadline)
 
 
-def merged_on_main(repo: Path, cfg: Config) -> dict[int, tuple[str, str, str]]:
+def merged_on_main(repo: Path, cfg: Config, deadline: float | None = None) -> dict[int, tuple[str, str, str]]:
     """{number: (merge sha, date, title)} for the pull requests merged into the main branch."""
-    log = git(repo, "log", "--first-parent", "--merges", "--format=%H%x09%cs%x09%s%x09%b%x1e", cfg.main_ref)
+    log = git(repo, "log", "--first-parent", "--merges", "--format=%H%x09%cs%x09%s%x09%b%x1e", cfg.main_ref, deadline=deadline)
     out: dict[int, tuple[str, str, str]] = {}
     for rec in log.split("\x1e"):
         rec = rec.strip("\n")
@@ -97,7 +104,7 @@ def merged_on_main(repo: Path, cfg: Config) -> dict[int, tuple[str, str, str]]:
     return out
 
 
-def covered(repo: Path, cfg: Config) -> set[int]:
+def covered(repo: Path, cfg: Config, deadline: float | None = None) -> set[int]:
     """Pull requests with an event on any local branch, remote branch, past version or worktree."""
     out: set[int] = set()
     file_re = cfg.file_re
@@ -111,41 +118,47 @@ def covered(repo: Path, cfg: Config) -> set[int]:
             if pm:
                 out.update(int(x) for x in re.findall(r"\d+", pm.group(1)))
 
-    for name in git(repo, "log", "--all", "--format=", "--name-only", "--", cfg.events).split("\n"):
+    for name in git(repo, "log", "--all", "--format=", "--name-only", "--", cfg.events, deadline=deadline).split("\n"):
         if name:
             add(name)
     # the prs: lists of those events, from every version git has of them (an event on a
     # branch that is not checked out anywhere covers its prs: too)
-    patch = git(repo, "log", "--all", "--format=", "-p", "--unified=0", "--", cfg.events)
+    patch = git(repo, "log", "--all", "--format=", "-p", "--unified=0", "--", cfg.events, deadline=deadline)
     for m in re.finditer(r"^\+prs:\s*\[([^\]]*)\]", patch, re.M):
         out.update(int(x) for x in re.findall(r"\d+", m.group(1)))
-    for line in git(repo, "worktree", "list", "--porcelain").splitlines():
+    for line in git(repo, "worktree", "list", "--porcelain", deadline=deadline).splitlines():
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         if line.startswith("worktree "):
             d = Path(line[9:]) / cfg.events
             if d.is_dir():
                 for p in d.glob("*.md"):
+                    if deadline is not None and time.monotonic() >= deadline:
+                        break
                     try:
-                        add(p.name, p.read_text(encoding="utf-8"))
-                    except OSError:
+                        add(p.name, p.read_text(encoding="utf-8", errors="replace"))
+                    except (OSError, UnicodeError):
                         pass
     return out
 
 
-def _trail_only(repo: Path, cfg: Config, sha: str) -> bool:
-    files = [f for f in git(repo, "diff", "--name-only", "--no-renames", f"{sha}^1", sha, "--").split("\n") if f]
+def _trail_only(repo: Path, cfg: Config, sha: str, deadline: float | None = None) -> bool:
+    files = [
+        f for f in git(repo, "diff", "--name-only", "--no-renames", f"{sha}^1", sha, "--", deadline=deadline).split("\n") if f
+    ]
     return bool(files) and all(cfg.is_trail_only(f) for f in files)
 
 
-def unwritten(repo: Path, cfg: Config, prs: set[int], fetch: bool = True) -> list[int]:
+def unwritten(repo: Path, cfg: Config, prs: set[int], fetch: bool = True, deadline: float | None = None) -> list[int]:
     """Of these pull requests, the ones merged into main with no event yet."""
     asked = {n for n in prs if n > cfg.missing_after}
     if not asked:
         return []
     if fetch:
-        fetch_main(repo, cfg)
-    main = merged_on_main(repo, cfg)
-    left = (asked & set(main)) - covered(repo, cfg)
-    return sorted(n for n in left if not _trail_only(repo, cfg, main[n][0]))
+        fetch_main(repo, cfg, deadline=deadline)
+    main = merged_on_main(repo, cfg, deadline=deadline)
+    left = (asked & set(main)) - covered(repo, cfg, deadline=deadline)
+    return sorted(n for n in left if not _trail_only(repo, cfg, main[n][0], deadline=deadline))
 
 
 def recent_unwritten(repo: Path, cfg: Config, days: int, fetch: bool = True) -> list[tuple[int, str, str]]:
@@ -164,23 +177,43 @@ def recent_unwritten(repo: Path, cfg: Config, days: int, fetch: bool = True) -> 
 # ---- per-session memory: what a session merged, what sessions left unwritten -------------
 
 
-def _session_file(repo: Path, session: str) -> Path:
-    return STATE_DIR / "sessions" / f"{_key(repo_key(repo), session)}.json"
+def _session_file(repo: Path, session: str, deadline: float | None = None) -> Path:
+    return STATE_DIR / "sessions" / f"{_key(repo_key(repo, deadline=deadline), session)}.json"
 
 
-def record_merges(repo: Path, session: str, prs: set[int]) -> None:
+def _recall_file(repo: Path, session: str, deadline: float | None = None) -> Path:
+    return STATE_DIR / "recalled" / f"{_key(repo_key(repo, deadline=deadline), session)}.flag"
+
+
+def record_recall(repo: Path, session: str, deadline: float | None = None) -> None:
+    """Remember that this session has run `trail recall` in this repository."""
+    if not session:
+        return
+    p = _recall_file(repo, session, deadline=deadline)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(time.strftime("%Y-%m-%dT%H:%M:%S") + "\n", encoding="utf-8")
+
+
+def has_recalled(repo: Path, session: str, deadline: float | None = None) -> bool:
+    """True when this session has already run `trail recall` in this repository."""
+    if not session:
+        return False
+    return _recall_file(repo, session, deadline=deadline).is_file()
+
+
+def record_merges(repo: Path, session: str, prs: set[int], deadline: float | None = None) -> None:
     """Remember that this session merged these pull requests (from a tool-use hook)."""
     if not prs:
         return
-    p = _session_file(repo, session)
+    p = _session_file(repo, session, deadline=deadline)
     p.parent.mkdir(parents=True, exist_ok=True)
-    have = recorded_merges(repo, session)
+    have = recorded_merges(repo, session, deadline=deadline)
     p.write_text(json.dumps(sorted(have | prs)), encoding="utf-8")
 
 
-def recorded_merges(repo: Path, session: str) -> set[int]:
+def recorded_merges(repo: Path, session: str, deadline: float | None = None) -> set[int]:
     try:
-        data = json.loads(_session_file(repo, session).read_text(encoding="utf-8"))
+        data = json.loads(_session_file(repo, session, deadline=deadline).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return set()
     return {n for n in data if isinstance(n, int)} if isinstance(data, list) else set()
@@ -190,20 +223,28 @@ def log_path() -> Path:
     return STATE_DIR / "unwritten.jsonl"
 
 
-def remember_unwritten(repo: Path, session: str, prs: list[int], agent: str) -> None:
+def remember_unwritten(repo: Path, session: str, prs: list[int], agent: str, deadline: float | None = None) -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    rec = {"repo": repo_key(repo), "session": session, "agent": agent, "prs": prs, "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    rec = {
+        "repo": repo_key(repo, deadline=deadline),
+        "session": session,
+        "agent": agent,
+        "prs": prs,
+        "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
     with log_path().open("a", encoding="utf-8") as f:
         f.write(json.dumps(rec) + "\n")
 
 
-def earlier_unwritten(repo: Path, cfg: Config) -> list[tuple[str, list[int]]]:
+def earlier_unwritten(repo: Path, cfg: Config, deadline: float | None = None) -> list[tuple[str, list[int]]]:
     """(session, pull requests) that earlier sessions in this repository left with no event."""
-    try:
-        lines = log_path().read_text(encoding="utf-8").splitlines()
-    except OSError:
+    if deadline is not None and time.monotonic() >= deadline:
         return []
-    me = repo_key(repo)
+    try:
+        lines = log_path().read_text(encoding="utf-8", errors="replace").splitlines()
+    except (OSError, UnicodeError):
+        return []
+    me = repo_key(repo, deadline=deadline)
     recs = []
     for line in lines[-200:]:
         try:
@@ -215,7 +256,7 @@ def earlier_unwritten(repo: Path, cfg: Config) -> list[tuple[str, list[int]]]:
             recs.append(rec)
     if not recs:
         return []
-    have = covered(repo, cfg)
+    have = covered(repo, cfg, deadline=deadline)
     out = []
     for rec in recs[-50:]:
         left = [n for n in rec.get("prs", []) if isinstance(n, int) and n not in have]

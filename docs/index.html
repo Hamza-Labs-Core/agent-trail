@@ -112,11 +112,12 @@
 
   <h3>Any agent: <code>trail init --agent</code></h3>
   <p>Writes each agent's files into the repository, merging into what's already there:</p>
-  <div class="block"><pre><code>trail init --agent claude   <span class="c"># .claude/settings.json: the marketplace and plugin</span>
-trail init --agent codex    <span class="c"># AGENTS.md block and .codex/hooks.json</span>
-trail init --agent cursor   <span class="c"># .cursor/rules/trail.mdc and .cursor/hooks.json</span>
-trail init --agent gemini   <span class="c"># AGENTS.md block and GEMINI.md (@./AGENTS.md)</span>
-trail init --agent agents   <span class="c"># AGENTS.md block, for any agent that reads it</span></code></pre></div>
+  <div class="block"><pre><code>trail init --agent claude       <span class="c"># .claude/settings.json: the marketplace and plugin</span>
+trail init --agent codex        <span class="c"># AGENTS.md block and .codex/hooks.json</span>
+trail init --agent cursor       <span class="c"># .cursor/rules/trail.mdc and .cursor/hooks.json</span>
+trail init --agent gemini       <span class="c"># AGENTS.md, GEMINI.md and .gemini/settings.json</span>
+trail init --agent antigravity  <span class="c"># AGENTS.md block and .agents/hooks.json</span>
+trail init --agent agents       <span class="c"># AGENTS.md block (instruction-only: OpenCode, Kimi, z.ai)</span></code></pre></div>
 
   <h3>GitHub Action</h3>
   <p>Runs <code>trail check</code> on pull requests, with the runner's own Python and nothing installed:</p>

@@ -22,15 +22,15 @@ Commands:
                               FILE's text (- for stdin), so a section can be compressed alone
     init [--agent A ...]      write .trail.toml and the trail's folders; with --agent, the
                               files that make an agent follow the trail (claude, codex,
-                              cursor, gemini, agents: a generic AGENTS.md block)
+                              cursor, gemini, antigravity, agents: a generic AGENTS.md block)
     remind [--pr N ...] [--days D] [--json] [--strict]
                               what the trail is missing now: the given merged pull requests
                               (or those merged in the last D days, default 14) with no
                               event on any branch, and the tags with no snapshot
     is-trail-only RANGE       exit 0 when RANGE (A..B, or one commit: its change from its
                               first parent) changes only trail paths, 1 when it changes others
-    hook --agent A            a coding agent's session hook (claude, codex, cursor); reads
-                              the hook's JSON on stdin, always exits 0
+    hook --agent A            a coding agent's session/tool hook (claude, codex, cursor,
+                              gemini, antigravity); reads JSON on stdin, always exits 0
 
 Settings come from .trail.toml at the repository root (`trail init` writes one).
 Standard library only; git is the only outside program.

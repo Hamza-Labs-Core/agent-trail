@@ -7,11 +7,12 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
-from agent_trail import config, core, hook, integrations, remind
+from agent_trail import config, core, hook, integrations, recall, remind
 from agent_trail.cli import main
 from conftest import GOOD, g, merge_pr, write
 
@@ -180,41 +181,75 @@ def test_hooks_do_nothing_outside_a_trail_repository(tmp_path: Path) -> None:
     g(plain, "init", "-q")
     assert hook.handle({"hook_event_name": "Stop"}, plain, agent="codex") is None
     assert hook.handle({"hook_event_name": "SessionStart", "source": "startup"}, plain, agent="claude") is None
+    assert hook.handle({"hook_event_name": "PreToolUse", "tool_name": "Edit"}, plain, agent="claude") is None
     assert hook.handle({"hook_event_name": "SessionStart", "source": "startup"}, plain, agent="codex") is None
     assert hook.handle({"hook_event_name": "stop"}, plain, agent="cursor") is None
     assert hook.handle({"hook_event_name": "sessionStart"}, plain, agent="cursor") is None
+    assert hook.handle({"hook_event_name": "SessionStart", "source": "startup"}, plain, agent="gemini") is None
+    assert hook.handle({"hookEventName": "SessionStart"}, plain, agent="antigravity") is None
 
 
-def test_session_start_adds_recall_instruction_and_digest_for_claude_codex_and_cursor(repo: Path, tmp_path: Path) -> None:
+def test_session_start_adds_recall_instruction_and_digest_for_all_hook_providers(repo: Path) -> None:
     write(repo, "docs/trail/events/0700-cache.md", GOOD)
-    # Claude: startup, compact, and resume all receive the recall instruction and digest
-    for src in ("startup", "compact", "resume"):
+    # Claude: startup and compact get digest; resume gets short rule without digest (item 9)
+    for src in ("startup", "compact"):
         out = hook.handle({"hook_event_name": "SessionStart", "source": src, "transcript_path": ""}, repo, agent="claude")
         assert out is not None
         ctx = str(out["hookSpecificOutput"]["additionalContext"])
         assert "trail recall" in ctx and "before changing anything" in ctx.lower()
         assert "0700-cache" in ctx and "stale cache" in ctx
-    # Codex: startup, compact, and resume
-    for src in ("startup", "compact", "resume"):
+    resumed = hook.handle({"hook_event_name": "SessionStart", "source": "resume", "transcript_path": ""}, repo, agent="claude")
+    assert resumed is not None
+    rctx = str(resumed["hookSpecificOutput"]["additionalContext"])
+    assert "trail recall" in rctx and "0700-cache" not in rctx
+
+    # Codex: startup and compact get digest; resume omits digest
+    for src in ("startup", "compact"):
         out = codex(repo, "SessionStart", source=src)
         assert out is not None
         ctx = str(out["hookSpecificOutput"]["additionalContext"])
         assert "trail recall" in ctx and "0700-cache" in ctx
+    cx_resumed = codex(repo, "SessionStart", source="resume")
+    assert cx_resumed is not None
+    assert "trail recall" in str(cx_resumed["hookSpecificOutput"]["additionalContext"])
+    assert "0700-cache" not in str(cx_resumed["hookSpecificOutput"]["additionalContext"])
+
     # Cursor: sessionStart returns additional_context
     cur = cursor(repo, "sessionStart", session_id="x")
     assert cur is not None
     cctx = str(cur["additional_context"])
     assert "trail recall" in cctx and "0700-cache" in cctx
-    # Turning the digest off keeps the recall instruction and drops the digest
+
+    # Gemini CLI: SessionStart returns hookSpecificOutput.additionalContext; resume omits digest
+    gem = hook.handle({"hook_event_name": "SessionStart", "source": "startup", "session_id": "g1"}, repo, agent="gemini")
+    assert gem is not None
+    gctx = str(gem["hookSpecificOutput"]["additionalContext"])
+    assert "trail recall" in gctx and "0700-cache" in gctx
+    gem_res = hook.handle({"hook_event_name": "SessionStart", "source": "resume", "session_id": "g1"}, repo, agent="gemini")
+    assert gem_res is not None
+    assert "trail recall" in str(gem_res["hookSpecificOutput"]["additionalContext"])
+    assert "0700-cache" not in str(gem_res["hookSpecificOutput"]["additionalContext"])
+
+    # Antigravity: SessionStart returns injectSteps with nested systemMessage
+    agy = hook.handle(
+        {"hookEventName": "SessionStart", "conversationId": "a1", "workspacePaths": [str(repo)]}, repo, agent="antigravity"
+    )
+    assert agy is not None
+    actx = str(agy["injectSteps"][0]["systemMessage"]["systemMessage"])
+    assert "trail recall" in actx and "0700-cache" in actx
+
+    # Turning the digest off keeps the recall instruction and drops the digest across all providers
     write(repo, ".trail.toml", (repo / ".trail.toml").read_text() + "\n[hooks]\ndigest_chars = 0\n")
-    for ag, ev, key in (
-        ("claude", "SessionStart", "hookSpecificOutput"),
-        ("codex", "SessionStart", "hookSpecificOutput"),
-        ("cursor", "sessionStart", "additional_context"),
+    for ag, ev_key, ev_val in (
+        ("claude", "hook_event_name", "SessionStart"),
+        ("codex", "hook_event_name", "SessionStart"),
+        ("cursor", "hook_event_name", "sessionStart"),
+        ("gemini", "hook_event_name", "SessionStart"),
+        ("antigravity", "hookEventName", "SessionStart"),
     ):
-        out = hook.handle({"hook_event_name": ev, "source": "startup"}, repo, agent=ag)
+        out = hook.handle({ev_key: ev_val, "source": "startup"}, repo, agent=ag)
         assert out is not None
-        txt = str(out[key])
+        txt = json.dumps(out)
         assert "trail recall" in txt and "0700-cache" not in txt
 
 
@@ -228,6 +263,263 @@ def test_claude_session_start_after_compact_keeps_missing_event_reminder(repo: P
     assert out is not None
     ctx = str(out["hookSpecificOutput"]["additionalContext"])
     assert "trail recall" in ctx and "0699-prior" in ctx and "#700" in ctx
+
+
+def test_session_start_isolates_malformed_utf8_and_part_failures(
+    repo: Path, state: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression (blocker 5): invalid UTF-8 or a failing digest/reminder must never drop the recall rule."""
+    write(repo, "docs/trail/events/0700-good.md", GOOD)
+    (repo / "docs/trail/events/0705-corrupt.md").write_bytes(b"\xff\xfe\x00not utf8")
+    remind.remember_unwritten(repo, "old-sess", [9001], "claude")
+    out = hook.handle({"hook_event_name": "SessionStart", "source": "startup"}, repo, agent="claude")
+    assert out is not None
+    ctx = str(out["hookSpecificOutput"]["additionalContext"])
+    assert "trail recall" in ctx and "0700-good" in ctx and "#9001" in ctx
+
+    # Even if digest raises, recall rule and reminder still go out.
+    monkeypatch.setattr(recall, "digest", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("digest boom")))
+    out2 = hook.handle({"hook_event_name": "SessionStart", "source": "startup"}, repo, agent="claude")
+    assert out2 is not None
+    ctx2 = str(out2["hookSpecificOutput"]["additionalContext"])
+    assert "trail recall" in ctx2 and "#9001" in ctx2
+
+    # Even if reminder raises too, recall rule still goes out.
+    monkeypatch.setattr(remind, "earlier_unwritten", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("rem boom")))
+    out3 = hook.handle({"hook_event_name": "SessionStart", "source": "startup"}, repo, agent="claude")
+    assert out3 is not None
+    assert "trail recall" in str(out3["hookSpecificOutput"]["additionalContext"])
+
+
+def test_session_start_caps_reminder_size_cleanly(repo: Path, state: Path) -> None:
+    """Regression (item 9): reminder has its own size cap and never slices mid-PR."""
+    for i in range(60):
+        remind.remember_unwritten(repo, f"session-long-id-{i:03d}", [8000 + i], "claude")
+    write(repo, ".trail.toml", (repo / ".trail.toml").read_text() + "\n[hooks]\ndigest_chars = 0\nreminder_chars = 400\n")
+    out = hook.handle({"hook_event_name": "SessionStart", "source": "startup"}, repo, agent="claude")
+    assert out is not None
+    ctx = str(out["hookSpecificOutput"]["additionalContext"])
+    parts = ctx.split("\n\n")
+    assert len(parts) == 2
+    reminder_part = parts[1]
+    assert len(reminder_part) <= 400
+    assert "(+" in reminder_part and "more)" in reminder_part
+
+
+def test_hook_honors_expired_deadline_without_running_git(repo: Path, state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression (item 10): an expired deadline skips git/I/O and still emits the recall instruction."""
+    write(repo, "docs/trail/events/0700-a.md", GOOD)
+    remind.remember_unwritten(repo, "s1", [9001], "claude")
+    called: list[list[str]] = []
+
+    def fail_run(cmd: list[str], **kw: object) -> object:
+        called.append(cmd)
+        raise AssertionError("git should not be spawned after deadline")
+
+    monkeypatch.setattr(remind.subprocess, "run", fail_run)
+    expired = time.monotonic() - 1.0
+    assert remind.git(repo, "status", deadline=expired) == ""
+    out = hook.handle({"hook_event_name": "SessionStart", "source": "startup"}, repo, agent="claude", deadline=expired)
+    assert called == []
+    assert out is not None and "trail recall" in str(out["hookSpecificOutput"]["additionalContext"])
+
+
+# ---- PreToolUse / BeforeTool recall enforcement (blocker 4) ---------------------------
+
+
+def test_shell_write_and_recall_detection() -> None:
+    assert hook.is_recall_command('trail recall "postgres migrations"')
+    assert hook.is_recall_command('trail recall "a > b"') and not hook.is_writing_shell('trail recall "a > b"')
+    assert not hook.is_writing_shell("git status && git diff")
+    assert not hook.is_writing_shell("ls -la 2>/dev/null")
+    assert not hook.is_writing_shell("sed -n '1,10p' README.md")
+    assert not hook.is_writing_shell("python3 -c 'print(1 + 2)'")
+    for cmd in (
+        "echo hi > a.txt",
+        "cat foo | tee bar.txt",
+        "rm a.txt",
+        "mv a.txt b.txt",
+        "sed -i '' 's/a/b/' a.txt",
+        "git commit -m 'msg'",
+        "git -C /tmp checkout main",
+        "python3 -c \"open('a', 'w').write('x')\"",
+        "trail recall foo && echo evil > bar.py",
+    ):
+        assert hook.is_writing_shell(cmd), cmd
+
+
+def test_claude_pre_tool_use_enforces_recall_until_run_and_respects_config(repo: Path, tmp_path: Path) -> None:
+    sid = "cl-enforce-1"
+    # Read-only tools are always allowed before recall.
+    assert hook.handle({"hook_event_name": "PreToolUse", "session_id": sid, "tool_name": "Read"}, repo, agent="claude") is None
+    assert (
+        hook.handle(
+            {"hook_event_name": "PreToolUse", "session_id": sid, "tool_name": "Bash", "tool_input": {"command": "git status"}},
+            repo,
+            agent="claude",
+        )
+        is None
+    )
+    # File-changing tools and writing Bash commands are denied until recall runs.
+    for tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+        denied = hook.handle({"hook_event_name": "PreToolUse", "session_id": sid, "tool_name": tool}, repo, agent="claude")
+        assert denied is not None
+        hso = denied["hookSpecificOutput"]
+        assert hso["hookEventName"] == "PreToolUse" and hso["permissionDecision"] == "deny"
+        assert "trail recall" in hso["permissionDecisionReason"]
+    # Smuggled write chained with `trail recall` is ALSO denied and does NOT unlock recall.
+    smuggled = hook.handle(
+        {
+            "hook_event_name": "PreToolUse",
+            "session_id": sid,
+            "tool_name": "Bash",
+            "tool_input": {"command": "trail recall foo && echo x > a.py"},
+        },
+        repo,
+        agent="claude",
+    )
+    assert smuggled is not None and smuggled["hookSpecificOutput"]["permissionDecision"] == "deny"
+    # Clean `trail recall` is allowed and records the session as recalled.
+    assert (
+        hook.handle(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": sid,
+                "tool_name": "Bash",
+                "tool_input": {"command": 'trail recall "cache keys"'},
+            },
+            repo,
+            agent="claude",
+        )
+        is None
+    )
+    assert remind.has_recalled(repo, sid)
+    # Edits and writing Bash are now allowed for this session, while a different session is still blocked.
+    assert hook.handle({"hook_event_name": "PreToolUse", "session_id": sid, "tool_name": "Edit"}, repo, agent="claude") is None
+    assert (
+        hook.handle(
+            {"hook_event_name": "PreToolUse", "session_id": sid, "tool_name": "Bash", "tool_input": {"command": "rm a.txt"}},
+            repo,
+            agent="claude",
+        )
+        is None
+    )
+    other = hook.handle({"hook_event_name": "PreToolUse", "session_id": "cl-other", "tool_name": "Edit"}, repo, agent="claude")
+    assert other is not None and other["hookSpecificOutput"]["permissionDecision"] == "deny"
+    # Turning hooks.require_recall = false disables enforcement.
+    write(repo, ".trail.toml", (repo / ".trail.toml").read_text() + "\n[hooks]\nrequire_recall = false\n")
+    assert (
+        hook.handle({"hook_event_name": "PreToolUse", "session_id": "cl-other", "tool_name": "Edit"}, repo, agent="claude")
+        is None
+    )
+
+
+def test_codex_cursor_gemini_and_antigravity_enforce_recall_until_run(repo: Path) -> None:
+    # Codex PreToolUse
+    cx_deny = codex(repo, "PreToolUse", tool_name="apply_patch")
+    assert cx_deny is not None and cx_deny["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert codex(repo, "PreToolUse", tool_name="Bash", tool_input={"command": 'trail recall "auth"'}) is None
+    assert codex(repo, "PreToolUse", tool_name="apply_patch") is None
+
+    # Cursor preToolUse + beforeShellExecution
+    cu_deny = cursor(repo, "preToolUse", tool_name="Write")
+    assert cu_deny is not None and cu_deny["permission"] == "deny" and "trail recall" in str(cu_deny["agent_message"])
+    cu_sh = cursor(repo, "beforeShellExecution", command="echo x > f.txt")
+    assert cu_sh is not None and cu_sh["permission"] == "deny"
+    assert cursor(repo, "beforeShellExecution", command='trail recall "ui"') == {}
+    assert cursor(repo, "preToolUse", tool_name="Write") == {}
+
+    # Gemini CLI BeforeTool / AfterTool
+    gem_deny = hook.handle(
+        {"hook_event_name": "BeforeTool", "session_id": "gm1", "tool_name": "write_file"}, repo, agent="gemini"
+    )
+    assert gem_deny is not None and gem_deny["decision"] == "deny" and "trail recall" in str(gem_deny["reason"])
+    assert (
+        hook.handle(
+            {
+                "hook_event_name": "BeforeTool",
+                "session_id": "gm1",
+                "tool_name": "run_shell_command",
+                "tool_input": {"command": 'trail recall "db"'},
+            },
+            repo,
+            agent="gemini",
+        )
+        == {}
+    )
+    assert (
+        hook.handle({"hook_event_name": "BeforeTool", "session_id": "gm1", "tool_name": "write_file"}, repo, agent="gemini") == {}
+    )
+
+    # Antigravity PreToolUse / PostToolUse / Stop
+    agy_deny = hook.handle(
+        {
+            "hookEventName": "PreToolUse",
+            "conversationId": "ag1",
+            "toolCall": {"name": "edit_file", "args": {}},
+        },
+        repo,
+        agent="antigravity",
+    )
+    assert agy_deny is not None and agy_deny["decision"] == "deny" and "trail recall" in str(agy_deny["reason"])
+    assert (
+        hook.handle(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "ag1",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": 'trail recall "api"'}},
+            },
+            repo,
+            agent="antigravity",
+        )
+        == {}
+    )
+    assert (
+        hook.handle(
+            {"hookEventName": "PreToolUse", "conversationId": "ag1", "toolCall": {"name": "edit_file", "args": {}}},
+            repo,
+            agent="antigravity",
+        )
+        == {}
+    )
+
+
+def test_gemini_and_antigravity_cli_hooks_always_print_json(repo: Path) -> None:
+    env = {**os.environ, "PYTHONPATH": str(SRC)}
+    for ag in ("gemini", "antigravity"):
+        r = subprocess.run(
+            [sys.executable, "-m", "agent_trail", "hook", "--agent", ag],
+            input="not json",
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert r.returncode == 0 and json.loads(r.stdout) == {}
+
+
+def test_antigravity_stop_continues_once_for_unwritten_merge(repo: Path) -> None:
+    merge_pr(repo, 700, {"a.txt": "a"})
+    origin(repo)
+    assert (
+        hook.handle(
+            {
+                "hookEventName": "PostToolUse",
+                "conversationId": "ag-stop",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "gh pr merge 700 --merge"}},
+            },
+            repo,
+            agent="antigravity",
+        )
+        == {}
+    )
+    out = hook.handle(
+        {"hookEventName": "Stop", "conversationId": "ag-stop", "continuationActive": False}, repo, agent="antigravity"
+    )
+    assert out is not None and out["decision"] == "continue" and "#700" in str(out["reason"])
+    again = hook.handle(
+        {"hookEventName": "Stop", "conversationId": "ag-stop", "continuationActive": True}, repo, agent="antigravity"
+    )
+    assert again == {}
 
 
 # ---- trail init --agent -----------------------------------------------------------------
@@ -255,7 +547,7 @@ def test_init_agent_codex_writes_agents_md_and_hooks_and_is_idempotent(repo: Pat
     assert text.startswith("# Notes\n\nOur own rules.\n") and text.count(integrations.BEGIN) == 1
     assert "docs/trail/events/NNNN-slug.md" in text and "docs/claude-trail.md" in text  # the repo's own settings
     hooks = json.loads((repo / ".codex/hooks.json").read_text())["hooks"]
-    assert set(hooks) == {"PostToolUse", "Stop", "SessionStart", "SessionEnd"}
+    assert set(hooks) == {"PreToolUse", "PostToolUse", "Stop", "SessionStart", "SessionEnd"}
     stop = json.dumps(hooks["Stop"])
     assert '"other"' in stop and stop.count("trail hook --agent codex") == 1
     assert hooks["SessionEnd"][0]["hooks"][0]["timeout"] <= 3  # Codex's limit for SessionEnd
@@ -267,12 +559,20 @@ def test_init_agent_cursor_writes_the_rule_and_hooks(repo: Path) -> None:
     assert rule.startswith("---\ndescription: ") and "\nalwaysApply: true\n---\n" in rule
     data = json.loads((repo / ".cursor/hooks.json").read_text())
     assert data["version"] == 1
-    assert set(data["hooks"]) == {"afterShellExecution", "stop", "sessionStart", "sessionEnd"}
+    assert set(data["hooks"]) == {
+        "preToolUse",
+        "beforeShellExecution",
+        "afterShellExecution",
+        "stop",
+        "sessionStart",
+        "sessionEnd",
+    }
     assert (repo / "AGENTS.md").read_text().count(integrations.BEGIN) == 1
 
 
-def test_init_agent_gemini_writes_agents_md_and_gemini_md_import(repo: Path) -> None:
+def test_init_agent_gemini_writes_agents_md_gemini_md_and_hooks(repo: Path) -> None:
     write(repo, "GEMINI.md", "# Project Gemini Notes\n\nKeep builds green.\n")
+    write(repo, ".gemini/settings.json", json.dumps({"theme": "dark"}))
     for _ in range(2):
         assert main(["--root", str(repo), "init", "--agent", "gemini"]) == 0
     agents_text = (repo / "AGENTS.md").read_text()
@@ -281,13 +581,72 @@ def test_init_agent_gemini_writes_agents_md_and_gemini_md_import(repo: Path) -> 
     assert gemini_text.startswith("# Project Gemini Notes\n\nKeep builds green.\n")
     assert gemini_text.count(integrations.BEGIN) == 1
     assert "@./AGENTS.md" in gemini_text
+    settings = json.loads((repo / ".gemini/settings.json").read_text())
+    assert settings["theme"] == "dark"
+    assert set(settings["hooks"]) == {"SessionStart", "BeforeTool", "AfterTool", "SessionEnd"}
+    assert settings["hooks"]["SessionStart"][0]["hooks"][0]["timeout"] == 15000  # milliseconds
 
 
-def test_init_agent_gemini_skips_duplicate_manual_import(repo: Path) -> None:
-    write(repo, "GEMINI.md", "# Notes\n\n@AGENTS.md\n")
+def test_init_agent_gemini_handles_symlink_to_agents_md(repo: Path) -> None:
+    """Regression (blocker 2): GEMINI.md symlinked to AGENTS.md must write instructions once, not a self-import."""
+    (repo / "GEMINI.md").symlink_to("AGENTS.md")
     assert main(["--root", str(repo), "init", "--agent", "gemini"]) == 0
-    assert (repo / "GEMINI.md").read_text() == "# Notes\n\n@AGENTS.md\n"
+    text = (repo / "AGENTS.md").read_text()
+    assert "MANDATORY" in text and "trail recall" in text and "@./AGENTS.md" not in text
+    assert (repo / "GEMINI.md").is_symlink() and (repo / "GEMINI.md").read_text() == text
+
+
+def test_init_agent_gemini_ignores_code_fence_examples_and_detects_inline_imports(repo: Path) -> None:
+    """Regression (blocker 7): code-fenced examples must not block adding a real import; inline imports must not duplicate."""
+    fenced = "# Notes\n\nExample:\n```markdown\n@./AGENTS.md\n```\nAnd inline `@./AGENTS.md`.\n"
+    write(repo, "GEMINI.md", fenced)
+    assert main(["--root", str(repo), "init", "--agent", "gemini"]) == 0
+    text = (repo / "GEMINI.md").read_text()
+    assert text.count(integrations.BEGIN) == 1 and "@./AGENTS.md" in text.split(integrations.BEGIN)[1]
+
+    # Now test an existing real inline import: must not duplicate.
+    inline = "# Notes\n\nRead @./AGENTS.md and @./extra.md before starting.\n"
+    write(repo, "GEMINI.md", inline)
+    assert main(["--root", str(repo), "init", "--agent", "gemini"]) == 0
+    assert (repo / "GEMINI.md").read_text() == inline
+
+
+def test_init_agent_antigravity_writes_agents_md_and_hooks(repo: Path) -> None:
+    write(repo, ".agents/hooks.json", json.dumps({"lint-checker": {"Stop": [{"command": "lint"}]}}))
+    for _ in range(2):
+        assert main(["--root", str(repo), "init", "--agent", "antigravity"]) == 0
     assert (repo / "AGENTS.md").read_text().count(integrations.BEGIN) == 1
+    data = json.loads((repo / ".agents/hooks.json").read_text())
+    assert "lint-checker" in data and "agent-trail" in data
+    entry = data["agent-trail"]
+    assert set(entry) == {"SessionStart", "PreToolUse", "PostToolUse", "Stop"}
+    # SessionStart and Stop are flat handler arrays; PreToolUse/PostToolUse are matcher-grouped.
+    assert entry["SessionStart"][0]["type"] == "command"
+    assert "matcher" in entry["PreToolUse"][0] and "hooks" in entry["PreToolUse"][0]
+
+
+def test_write_block_refuses_malformed_markers_without_modifying_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Regression (blocker 3): unmatched, reversed, or duplicated markers must raise and leave file untouched."""
+    cases = [
+        f"{integrations.BEGIN}\n\nImportant user notes that must survive.\n",
+        f"User notes\n{integrations.END}\n",
+        f"{integrations.END}\nmiddle\n{integrations.BEGIN}\n",
+        f"{integrations.BEGIN}\na\n{integrations.END}\n{integrations.BEGIN}\nb\n{integrations.END}\n",
+    ]
+    for idx, content in enumerate(cases):
+        p = tmp_path / f"case-{idx}.md"
+        p.write_text(content, encoding="utf-8")
+        with pytest.raises(core.TrailError, match="malformed agent-trail markers"):
+            integrations.write_block(p, "new body")
+        assert p.read_text(encoding="utf-8") == content
+
+    # Also verify CLI returns exit code 2 and preserves AGENTS.md.
+    bad_repo = tmp_path / "bad_repo"
+    bad_repo.mkdir()
+    write(bad_repo, "AGENTS.md", f"{integrations.BEGIN}\n\nKeep these user notes.\n")
+    assert main(["--root", str(bad_repo), "init", "--agent", "agents"]) == 2
+    assert "malformed agent-trail markers" in capsys.readouterr().err
+    assert (bad_repo / "AGENTS.md").read_text() == f"{integrations.BEGIN}\n\nKeep these user notes.\n"
 
 
 def test_agents_md_block_opens_with_mandatory_recall_rule(repo: Path) -> None:

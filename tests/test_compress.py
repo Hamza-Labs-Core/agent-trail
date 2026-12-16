@@ -251,3 +251,85 @@ def test_digest_is_bounded_and_can_be_disabled(repo: Path, cfg: Config) -> None:
 
 def test_digest_returns_empty_on_empty_trail(repo: Path, cfg: Config) -> None:
     assert recall.digest(cfg) == ""
+
+
+def test_digest_scans_for_secrets_and_extra_secrets_and_drops_failing_docs(repo: Path, cfg: Config) -> None:
+    """Regression (blocker 1): documents failing core.scan_text must never enter the digest."""
+    secret_cfg = dataclasses.replace(cfg, extra_secrets=("ACME-[0-9]{6}",))
+    clean_ev = GOOD.replace("Built the thing; the first guess (a race) was wrong, the cause was a stale cache.", "Clean lesson.")
+    cred_ev = GOOD.replace("pr: 700", "pr: 701").replace(
+        "Built the thing; the first guess (a race) was wrong, the cause was a stale cache.",
+        "Leaked password: hunter2hunter2 in logs.",
+    )
+    extra_ev = GOOD.replace("pr: 700", "pr: 702").replace(
+        "Built the thing; the first guess (a race) was wrong, the cause was a stale cache.",
+        "Internal token ACME-123456 should never appear.",
+    )
+    write(repo, "docs/trail/events/0700-clean.md", clean_ev)
+    write(repo, "docs/trail/events/0701-cred.md", cred_ev)
+    write(repo, "docs/trail/events/0702-extra.md", extra_ev)
+    out = recall.digest(secret_cfg)
+    assert "Clean lesson." in out
+    assert "hunter2hunter2" not in out and "0701-cred" not in out
+    assert "ACME-123456" not in out and "0702-extra" not in out
+
+    # Now put a secret inside current.md: the snapshot must be excluded completely.
+    merge_pr(repo, 703, {"d.txt": "d", "docs/trail/events/0703-ok.md": clean_ev.replace("700", "703")})
+    g(repo, "tag", "v0.4.0")
+    tainted_snap = snapshot(
+        secret_cfg,
+        "v0.4.0",
+        {"What we learned": "- Never commit ACME-654321 or password: hunter2hunter2. (#703)"},
+    )
+    write(repo, "docs/trail/snapshots/v0.4.0.md", tainted_snap)
+    write(repo, "docs/trail/current.md", tainted_snap)
+    out2 = recall.digest(secret_cfg)
+    assert "ACME-654321" not in out2 and "hunter2hunter2" not in out2
+    assert "docs/trail/current.md" not in out2
+
+
+def test_digest_drops_oversized_items_instead_of_cutting_citations_or_code(repo: Path, cfg: Config) -> None:
+    """Regression (blocker 6): never cut mid-item into broken citations like `(#12…` or unclosed backticks."""
+    merge_pr(repo, 700, {"a.txt": "a", "docs/trail/events/0700-a.md": GOOD})
+    g(repo, "tag", "v0.4.0")
+    long_item = "- Never pass `--very-long-flag-name` to `some-command` when running `something-else` in CI. (#700)"
+    short_item = "- Keep `tests` fast. (#700)"
+    text = snapshot(cfg, "v0.4.0", {"Keep doing": f"{long_item}\n{short_item}"})
+    write(repo, "docs/trail/snapshots/v0.4.0.md", text)
+    write(repo, "docs/trail/current.md", text)
+    # Limit is large enough for header + short_item + footer, too small for long_item.
+    out = recall.digest(cfg, max_chars=140)
+    assert 0 < len(out) <= 140
+    assert short_item[2:] in out
+    assert "…" not in out
+    assert "(--very-long" not in out and "`--very-long" not in out
+    assert out.count("`") % 2 == 0
+    # When even the shortest item doesn't fit whole, return empty rather than cutting.
+    assert recall.digest(cfg, max_chars=70) == ""
+
+
+def test_digest_before_first_snapshot_reads_only_newest_n_events(
+    repo: Path, cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression (item 10): before the first snapshot, read at most MAX_DIGEST_EVENTS newest files."""
+    for i in range(1, 81):
+        ev = (
+            GOOD.replace("pr: 700", f"pr: {i}")
+            .replace("title: A change", f"title: Event {i}")
+            .replace("date: 2026-11-06", f"date: 2026-{(i % 12) + 1:02d}-{(i % 28) + 1:02d}")
+            .replace("Built the thing; the first guess (a race) was wrong, the cause was a stale cache.", f"Line {i}.")
+        )
+        write(repo, f"docs/trail/events/{i:04d}-ev-{i}.md", ev)
+    reads: list[str] = []
+    real_read_text = Path.read_text
+
+    def spy_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        if self.parent.name == "events":
+            reads.append(self.name)
+        return real_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_text", spy_read_text)
+    out = recall.digest(cfg)
+    assert len(reads) <= recall.MAX_DIGEST_EVENTS
+    assert "0080-ev-80.md" in reads and "0001-ev-1.md" not in reads
+    assert "Event 80" in out

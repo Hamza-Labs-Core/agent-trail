@@ -17,7 +17,8 @@ def test_no_file_gives_the_defaults(tmp_path: Path) -> None:
     assert not cfg.found
     assert (cfg.events, cfg.snapshots, cfg.current) == ("docs/trail/events", "docs/trail/snapshots", "docs/trail/current.md")
     assert cfg.main_ref == "origin/main" and cfg.missing_after == 0 and not cfg.owner_quotes
-    assert cfg.after_tag == "" and cfg.digest_chars == 3000
+    assert cfg.after_tag == "" and cfg.digest_chars == 3000 and cfg.reminder_chars == 1000
+    assert cfg.require_recall is True and cfg.timeout == 5
     assert cfg.trail_only_paths == ("docs/trail/events/**", "docs/trail/snapshots/**", "docs/trail/current.md")
 
 
@@ -44,6 +45,9 @@ def test_the_template_parses_to_the_defaults(tmp_path: Path) -> None:
         ("[snapshots]\ntag_prefix = 'rel-'\nafter_tag = 'v0.1.65'\n", "snapshots.after_tag must be rel-X.Y.Z"),
         ("[hooks]\ndigest_chars = -1\n", "hooks.digest_chars must be 0 (off) or more"),
         ("[hooks]\ndigest_chars = true\n", "hooks.digest_chars must be a int"),
+        ("[hooks]\nreminder_chars = -1\n", "hooks.reminder_chars must be 0 (off) or more"),
+        ("[hooks]\nrequire_recall = 'yes'\n", "hooks.require_recall must be a bool"),
+        ("[hooks]\ntimeout = 0\n", "hooks.timeout must be 1 or more"),
         ("[paths\n", ".trail.toml"),
     ],
 )
@@ -83,6 +87,9 @@ budget = 25000
 
 [hooks]
 digest_chars = 1500
+reminder_chars = 600
+require_recall = false
+timeout = 4
 
 [checks]
 default_secrets = false
@@ -121,6 +128,7 @@ def test_the_fallback_reader_is_used_without_tomllib(tmp_path: Path, monkeypatch
     cfg = config.parse(SAMPLE, tmp_path)
     assert cfg.pr_digits == 5 and cfg.main_ref == "upstream/trunk"
     assert cfg.after_tag == "rel-0.1.65" and cfg.digest_chars == 1500
+    assert cfg.reminder_chars == 600 and cfg.require_recall is False and cfg.timeout == 4
 
 
 def test_custom_naming_reaches_the_checker(tmp_path: Path) -> None:

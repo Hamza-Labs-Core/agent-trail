@@ -1,6 +1,9 @@
 {
-  "description": "The agent trail: remind a session that merged a pull request with no trail event",
+  "description": "The agent trail: enforce reading the trail before edits and remind a session that merged a pull request with no trail event",
   "hooks": {
+    "PreToolUse": [
+      { "hooks": [ { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/hooks/run-hook.sh", "timeout": 10 } ] }
+    ],
     "Stop": [
       { "hooks": [ { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/hooks/run-hook.sh", "timeout": 30 } ] }
     ],

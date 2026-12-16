@@ -122,6 +122,17 @@ def test_unsnapshotted_respects_snapshots_after_tag(repo: Path, capsys: pytest.C
     assert capsys.readouterr().out.split() == []
 
 
+def test_unsnapshotted_with_after_tag_does_not_hide_skipped_release(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Regression: with after_tag v0.1.9, tags .10 and .11, and only a .11 snapshot, .10 must still be reported."""
+    for n, tag in [(700, "v0.1.9"), (701, "v0.1.10"), (702, "v0.1.11")]:
+        merge_pr(repo, n, {f"{n}.txt": "x"})
+        g(repo, "tag", tag)
+    write(repo, ".trail.toml", (repo / ".trail.toml").read_text() + '\n[snapshots]\nafter_tag = "v0.1.9"\n')
+    write(repo, "docs/trail/snapshots/v0.1.11.md", "x")
+    assert main(["--root", str(repo), "unsnapshotted"]) == 0
+    assert capsys.readouterr().out.split() == ["v0.1.10"]
+
+
 def test_the_module_runs_from_a_subfolder(repo: Path) -> None:
     write(repo, "docs/trail/events/0700-a.md", GOOD)
     (repo / "deep" / "er").mkdir(parents=True)
