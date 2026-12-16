@@ -71,10 +71,11 @@ files. The hooks only adapt each agent's input and output to that check.
 
 | Agent | `--agent` | Instructions | Hooks | Reminds at |
 | --- | --- | --- | --- | --- |
-| Claude Code | `claude` | the plugin's `trail` skill and `/trail:*` commands | the plugin's `hooks/hooks.json` | Stop (blocks once), PreCompact, SessionStart, SessionEnd |
-| Codex | `codex` | `AGENTS.md` block | `.codex/hooks.json` | Stop (blocks once), SessionStart, SessionEnd |
-| Cursor | `cursor` | `.cursor/rules/trail.mdc` (always applied) | `.cursor/hooks.json` | stop (one follow-up), sessionStart, sessionEnd |
-| Anything else | `agents` | `AGENTS.md` block | none | `trail remind`, when the instructions say to run it |
+| Claude Code | `claude` | the plugin's `trail` skill and `/trail:*` commands | the plugin's `hooks/hooks.json` | SessionStart (recall + digest + unwritten), Stop (blocks once), PreCompact, SessionEnd |
+| Codex | `codex` | `AGENTS.md` block | `.codex/hooks.json` | SessionStart (recall + digest + unwritten), Stop (blocks once), SessionEnd |
+| Cursor | `cursor` | `.cursor/rules/trail.mdc` (always applied) | `.cursor/hooks.json` | sessionStart (recall + digest + unwritten), stop (one follow-up), sessionEnd |
+| Gemini CLI | `gemini` | `AGENTS.md` block + `GEMINI.md` (`@./AGENTS.md`) | none | `trail recall` at start, `trail remind` before finishing |
+| Anything else (`agy`, OpenCode, Kimi, z.ai / ZCode, …) | `agents` | `AGENTS.md` block | none | `trail recall` at start, `trail remind` before finishing |
 
 All the hooks follow the same safety rules:
 - A hook always exits 0, and Cursor's hook always prints JSON (`{}` when it has nothing to say).
@@ -123,8 +124,11 @@ The plugin adds:
   starts several in parallel on a large trail, so no single context has to hold it.
 - **`trail`** on the Bash tool's PATH (the plugin's `bin/`, run with the machine's `python3`;
   nothing to install).
-- **The hook** (`trail hook --agent claude`). It finds `gh pr merge N` in the session's
-  transcript and its subagents' transcripts.
+- **The hook** (`trail hook --agent claude`). On `SessionStart` (startup, resume, and after a
+  compact), it adds context telling the session to run `trail recall` before changing anything,
+  along with a bounded digest of the trail's lessons (`hooks.digest_chars`, default 3000 chars)
+  and any unwritten PRs. At `Stop`, `PreCompact`, and `SessionEnd`, it finds `gh pr merge N` in
+  the session's transcript and its subagents' transcripts.
 
 ### Codex
 
@@ -138,8 +142,10 @@ The plugin adds:
   - **Stop:** if a merged PR has no event, it returns `decision: block` with a reason. Codex
     continues with that reason as its next prompt. It does this once, guarded by
     `stop_hook_active`.
-  - **SessionStart:** at startup, it lists what earlier sessions left unwritten; on a resume or
-    after a compact, it reminds the session.
+  - **SessionStart:** on startup, resume, and after a compact, it tells the session to run
+    `trail recall` before changing anything, injects a bounded digest of the trail's lessons
+    (`hooks.digest_chars`), and lists unwritten PRs (earlier sessions on startup; this session
+    on resume or compact).
   - **SessionEnd:** it logs what's still unwritten. Codex caps SessionEnd at 3 seconds, so
     this one doesn't fetch.
 
@@ -156,17 +162,22 @@ it they do nothing.
   - **afterShellExecution:** it records `gh pr merge N` from `command`.
   - **stop:** if a merged PR has no event, it returns a `followup_message`, which Cursor sends
     as the next prompt. It does this once, and only while `loop_count` is 0.
-  - **sessionStart:** it returns `additional_context` listing what earlier sessions left
-    unwritten.
+  - **sessionStart:** it returns `additional_context` telling the session to run `trail recall`
+    before changing anything, with a bounded digest of the trail's lessons (`hooks.digest_chars`)
+    and what earlier sessions left unwritten.
   - **sessionEnd:** it logs what's still unwritten.
 
 The hooks need `trail` on the PATH. Cursor also reads `AGENTS.md`, so `--agent agents` works
 there too.
 
-### Any other agent
+### Gemini CLI and other agents
 
-`trail init --agent agents` writes the trail block into `AGENTS.md`, which many agents read.
-The block covers:
+`trail init --agent gemini` writes the trail block into `AGENTS.md` and adds `@./AGENTS.md` to
+`GEMINI.md` (Gemini CLI reads `GEMINI.md` by default and resolves `@`-imports).
+
+`trail init --agent agents` writes the trail block into `AGENTS.md`, which Antigravity (`agy`),
+OpenCode, Kimi Code, z.ai (ZCode), Codex, Cursor, and many other agents read directly. The
+block opens with a mandatory rule to run `trail recall` before changing anything, and covers:
 - `trail recall` at the start, and whenever the work moves into a new area;
 - writing an event for each merged pull request;
 - running `trail check` before pushing and `trail remind` before finishing;
@@ -356,7 +367,9 @@ agent finds the rest.
 the Action and the CLI only check. Any agent can build a snapshot with the same steps:
 
 1. Run `trail unsnapshotted`. It lists the tags with no snapshot, oldest first. Before the
-   first snapshot exists, it lists only the newest tag.
+   first snapshot exists, it lists only the newest tag — or set `snapshots.after_tag` in
+   `.trail.toml` (e.g. `after_tag = "v0.1.65"`) when adopting the trail in a repository with
+   older release tags, so snapshots start after that tag.
 2. For each tag, run `trail skeleton --tag <tag> > docs/trail/snapshots/<tag>.md`.
 3. Fold the new events into the four sections, with their citations.
 4. If `trail size` says the lessons are over the budget, compress them (see
@@ -386,7 +399,7 @@ keep that list equal to `trail_only.paths`. Maktaba's CI tests check this.
 
 | Command | |
 | --- | --- |
-| `trail init [--force] [--agent A …]` | Write a commented `.trail.toml` and create the events and snapshots folders. Add an agent's files with `--agent claude\|codex\|cursor\|agents`. |
+| `trail init [--force] [--agent A …]` | Write a commented `.trail.toml` and create the events and snapshots folders. Add an agent's files with `--agent claude\|codex\|cursor\|gemini\|agents`. |
 | `trail check [--no-git]` | Validate every event and snapshot: front matter, sections, names, citations, the computed tables, no secrets. Exits 1 when it finds problems. CI runs this. |
 | `trail remind [--pr N …] [--days D] [--no-tags] [--no-fetch] [--json] [--strict]` | What's missing now: the given merged PRs (or those merged in the last D days, default 14) with no event on any branch, and the tags with no snapshot. |
 | `trail missing [--ref R] [--pr N]` | The merged PRs up to R with no event at R (the snapshot's `Missing events`). With `--pr`, exits 1 when N is one of them. |
@@ -428,7 +441,11 @@ missing_after = 0    # pull requests up to this number are never listed as Missi
 
 [snapshots]
 tag_prefix = "v"     # a snapshot per <prefix>X.Y.Z tag
+after_tag = ""       # tags up to this one (e.g. "v0.1.65") never need a snapshot
 budget = 40000       # characters in the newest snapshot's four lesson sections; 0: no limit
+
+[hooks]
+digest_chars = 3000  # characters of recent & most-cited lessons injected at SessionStart; 0: off
 
 [checks]
 default_secrets = true   # refuse tokens, keys, passwords and URLs with passwords

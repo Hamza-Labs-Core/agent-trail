@@ -46,7 +46,8 @@ trail init                       # .trail.toml, the events and snapshots folders
 trail init --agent claude        # .claude/settings.json: this plugin for everyone in the repo
 trail init --agent codex         # AGENTS.md block and .codex/hooks.json
 trail init --agent cursor        # .cursor/rules/trail.mdc and .cursor/hooks.json
-trail init --agent agents        # AGENTS.md block, for any other agent
+trail init --agent gemini        # AGENTS.md block and GEMINI.md (@./AGENTS.md import)
+trail init --agent agents        # AGENTS.md block (Antigravity `agy`, OpenCode, Kimi, z.ai, …)
 ```
 
 For a pull-request check in CI, add the `Hamza-Labs-Core/agent-trail@v0` Action, with
@@ -131,15 +132,19 @@ instead.
 ## 3. When the hook speaks
 
 The plugin's hook runs at Stop, PreCompact, SessionStart and SessionEnd in a repository with a
-`.trail.toml`. It lists pull requests this session merged (`gh pr merge N` in the transcript,
-merged on the main branch) that have no event on any branch or worktree. When it blocks a Stop
-or reminds you after a compact, write those events now. At startup it may list PRs that
-earlier sessions left without one: write them if you have the context.
+`.trail.toml`. On SessionStart (startup, resume, and after a compact), it reminds you to run
+`trail recall` before changing anything, injects a short digest of the newest and most-cited
+lessons (`hooks.digest_chars`, default 3000 characters; `0` turns it off), and lists any
+unwritten PRs. It also lists pull requests this session merged (`gh pr merge N` in the
+transcript, merged on the main branch) that have no event on any branch or worktree. When it
+blocks a Stop or reminds you after a compact, write those events now. At startup it may list
+PRs that earlier sessions left without one: write them if you have the context.
 
 ## 4. After a v* tag: build the snapshot
 
 `/trail:snapshot` builds every missing one. `trail unsnapshotted` lists the tags that have no
-snapshot. For each tag, oldest first:
+snapshot (set `snapshots.after_tag` in `.trail.toml` when starting a trail in a repo with older
+release tags so they aren't demanded). For each tag, oldest first:
 
 ```bash
 trail skeleton --tag vX.Y.Z > docs/trail/snapshots/vX.Y.Z.md

@@ -22,7 +22,7 @@ Commands:
                               FILE's text (- for stdin), so a section can be compressed alone
     init [--agent A ...]      write .trail.toml and the trail's folders; with --agent, the
                               files that make an agent follow the trail (claude, codex,
-                              cursor, agents: a generic AGENTS.md block)
+                              cursor, gemini, agents: a generic AGENTS.md block)
     remind [--pr N ...] [--days D] [--json] [--strict]
                               what the trail is missing now: the given merged pull requests
                               (or those merged in the last D days, default 14) with no

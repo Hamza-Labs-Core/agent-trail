@@ -177,3 +177,77 @@ def test_dupes_groups_items_that_say_nearly_the_same_thing(repo: Path, cfg: Conf
     out = capsys.readouterr().out
     assert "1 group(s), 2 of 4 items" in out and "Fonts" not in out
     assert "no near-duplicates" in recall.dupes_report("s.md", text, threshold=0.99)
+
+
+# ---- session-start digest -------------------------------------------------------------
+
+
+def test_digest_uses_current_snapshot_most_cited_and_newest_first(repo: Path, cfg: Config) -> None:
+    e1 = GOOD.replace("pr: 700", "pr: 700").replace("date: 2026-11-06", "date: 2026-11-01")
+    e2 = GOOD.replace("pr: 700", "pr: 701").replace("date: 2026-11-06", "date: 2026-11-05")
+    e3 = GOOD.replace("pr: 700", "pr: 702").replace("date: 2026-11-06", "date: 2026-11-10")
+    merge_pr(repo, 700, {"a.txt": "a", "docs/trail/events/0700-old.md": e1})
+    merge_pr(repo, 701, {"b.txt": "b", "docs/trail/events/0701-mid.md": e2})
+    merge_pr(repo, 702, {"c.txt": "c", "docs/trail/events/0702-new.md": e3})
+    g(repo, "tag", "v0.4.0")
+    body = {
+        "Keep doing": (
+            "- Old single-cited lesson. (#700)\n"
+            "- Newest single-cited lesson. (#702)\n"
+            "- Recurring multi-cited lesson. (#700, #701)"
+        ),
+        "What we learned": "- Mid-age lesson. (#701)",
+    }
+    text = snapshot(cfg, "v0.4.0", body)
+    write(repo, "docs/trail/snapshots/v0.4.0.md", text)
+    write(repo, "docs/trail/current.md", text)
+    out = recall.digest(cfg)
+    assert out.startswith("Trail digest (docs/trail/current.md;")
+    assert out.index("Recurring multi-cited") < out.index("Newest single-cited")
+    assert out.index("Newest single-cited") < out.index("Mid-age lesson")
+    assert out.index("Mid-age lesson") < out.index("Old single-cited")
+
+
+def test_digest_before_first_snapshot_uses_newest_events_titles_and_first_lines(repo: Path, cfg: Config) -> None:
+    e_old = (
+        GOOD.replace("title: A change", "title: Older event")
+        .replace("date: 2026-11-06", "date: 2026-11-01")
+        .replace("Built the thing; the first guess (a race) was wrong, the cause was a stale cache.", "Old first line.")
+    )
+    e_new = (
+        GOOD.replace("pr: 700", "pr: 705")
+        .replace("title: A change", "title: Newer event")
+        .replace("date: 2026-11-06", "date: 2026-11-12")
+        .replace("Built the thing; the first guess (a race) was wrong, the cause was a stale cache.", "New first line.")
+    )
+    write(repo, "docs/trail/events/0700-old.md", e_old)
+    write(repo, "docs/trail/events/0705-new.md", e_new)
+    out = recall.digest(cfg)
+    assert "0705-new: Newer event — New first line." in out
+    assert "0700-old: Older event — Old first line." in out
+    assert out.index("0705-new") < out.index("0700-old")
+
+
+def test_digest_is_bounded_and_can_be_disabled(repo: Path, cfg: Config) -> None:
+    for i in range(40):
+        n = 700 + i
+        ev = (
+            GOOD.replace("pr: 700", f"pr: {n}")
+            .replace("title: A change", f"title: Event number {n} with a descriptive title")
+            .replace("date: 2026-11-06", f"date: 2026-11-{(i % 28) + 1:02d}")
+            .replace(
+                "Built the thing; the first guess (a race) was wrong, the cause was a stale cache.",
+                f"Lesson {n}: " + "important detail " * 8,
+            )
+        )
+        write(repo, f"docs/trail/events/{n:04d}-ev-{n}.md", ev)
+    default_out = recall.digest(cfg)
+    assert 0 < len(default_out) <= 3000
+    assert "more; run `trail recall" in default_out
+    small_out = recall.digest(cfg, max_chars=300)
+    assert 0 < len(small_out) <= 300
+    assert recall.digest(dataclasses.replace(cfg, digest_chars=0)) == ""
+
+
+def test_digest_returns_empty_on_empty_trail(repo: Path, cfg: Config) -> None:
+    assert recall.digest(cfg) == ""

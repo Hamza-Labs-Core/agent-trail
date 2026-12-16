@@ -96,6 +96,32 @@ def test_unsnapshotted(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert capsys.readouterr().out.split() == ["v0.4.1", "v0.4.2"]
 
 
+def test_unsnapshotted_respects_snapshots_after_tag(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    for n, tag in [(700, "v0.1.0"), (701, "v0.1.64"), (702, "v0.1.65")]:
+        merge_pr(repo, n, {f"{n}.txt": "x"})
+        g(repo, "tag", tag)
+    # Without after_tag, the newest pre-trail tag is still demanded.
+    assert main(["--root", str(repo), "unsnapshotted"]) == 0
+    assert capsys.readouterr().out.split() == ["v0.1.65"]
+    # With snapshots.after_tag set to the last pre-trail tag, old tags are ignored.
+    write(repo, ".trail.toml", (repo / ".trail.toml").read_text() + '\n[snapshots]\nafter_tag = "v0.1.65"\n')
+    assert main(["--root", str(repo), "unsnapshotted"]) == 0
+    assert capsys.readouterr().out.split() == []
+    # New tags after after_tag are listed oldest first, even before any snapshot exists.
+    merge_pr(repo, 703, {"703.txt": "x"})
+    g(repo, "tag", "v0.1.66")
+    merge_pr(repo, 704, {"704.txt": "x"})
+    g(repo, "tag", "v0.1.67")
+    assert main(["--root", str(repo), "unsnapshotted"]) == 0
+    assert capsys.readouterr().out.split() == ["v0.1.66", "v0.1.67"]
+    write(repo, "docs/trail/snapshots/v0.1.66.md", "x")
+    assert main(["--root", str(repo), "unsnapshotted"]) == 0
+    assert capsys.readouterr().out.split() == ["v0.1.67"]
+    write(repo, "docs/trail/snapshots/v0.1.67.md", "x")
+    assert main(["--root", str(repo), "unsnapshotted"]) == 0
+    assert capsys.readouterr().out.split() == []
+
+
 def test_the_module_runs_from_a_subfolder(repo: Path) -> None:
     write(repo, "docs/trail/events/0700-a.md", GOOD)
     (repo / "deep" / "er").mkdir(parents=True)

@@ -778,11 +778,20 @@ def tags(cfg: Config = DEFAULT) -> list[str]:
 
 
 def tags_without_snapshot(cfg: Config = DEFAULT) -> list[str]:
-    """Tags newer than the oldest snapshot with no snapshot, oldest first. Before the first
-    snapshot, only the newest tag: the trail starts there, not at every old release."""
+    """Tags that still need a snapshot, oldest first.
+
+    When `snapshots.after_tag` is set, tags up to that tag are ignored so a repository that
+    adopted the trail late is never asked to snapshot older releases. Otherwise, once a
+    snapshot exists, tags newer than the oldest snapshot are listed; before the first
+    snapshot, only the newest tag."""
     snaps, _ = snapshots_at(cfg)
     have = {Path(p).stem for p in snaps}
     all_tags = tags(cfg)
+    if cfg.after_tag:
+        floor = _version(cfg.after_tag, cfg)
+        if have:
+            floor = max(floor, min(_version(t, cfg) for t in have))
+        return [t for t in all_tags if _version(t, cfg) > floor and t not in have]
     if not have:
         return all_tags[-1:]
     oldest = min(_version(t, cfg) for t in have)

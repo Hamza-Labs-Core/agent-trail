@@ -7,7 +7,9 @@
     cursor    .cursor/rules/trail.mdc: the instructions as an always-applied rule;
               .cursor/hooks.json: afterShellExecution, stop, sessionStart and sessionEnd run
               `trail hook --agent cursor`
-    agents    AGENTS.md: the trail block, for any agent that reads AGENTS.md
+    gemini    AGENTS.md: the trail block; GEMINI.md: imports @./AGENTS.md for Gemini CLI
+    agents    AGENTS.md: the trail block, for any agent that reads AGENTS.md (Antigravity
+              `agy`, OpenCode, Kimi, ZCode / z.ai, …)
 
 Every writer merges into what is there: JSON files keep their other keys and hooks, and the
 AGENTS.md block is replaced between its markers (or appended), never duplicated. The Codex
@@ -18,12 +20,13 @@ missing `trail` makes them do nothing.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
 from .config import Config
 
-AGENTS = ("claude", "codex", "cursor", "agents")
+AGENTS = ("claude", "codex", "cursor", "gemini", "agents")
 REPO = "Hamza-Labs-Core/agent-trail"
 MARKETPLACE = "agent-trail"
 PLUGIN = "trail"
@@ -42,17 +45,18 @@ def instructions(cfg: Config) -> str:
     )
     return f"""## The agent trail
 
-This repository keeps what coding-agent sessions learned in its trail, so the next session
-starts from it (https://github.com/{REPO}). The settings are in `.trail.toml`.
+**MANDATORY — BEFORE CHANGING ANYTHING:** Run `trail recall "<words about your task>"` at the
+start of every session, and run it again whenever your work moves into a new area. Do not edit
+files or propose changes before checking the trail's lessons.
 
-**At the start of a session, and whenever the work moves into a new area**, ask the trail
-what it knows instead of reading `{cfg.current}` whole (on a large trail that costs tens of
-thousands of tokens):
+This repository keeps what coding-agent sessions learned in its trail (`.trail.toml`,
+https://github.com/{REPO}). Don't read `{cfg.current}` whole (on a large trail that costs tens
+of thousands of tokens); query it with `trail recall` instead:
 
 ```bash
-trail recall                              # what the lessons cover
+trail recall                                  # what the lessons cover
 trail recall "<a few words about the task>"   # the lessons that bear on it, best first
-trail recall --all "<words>"              # every event, not only the summary
+trail recall --all "<words>"                  # every event, not only the summary
 ```
 
 It ranks the newest snapshot's lessons and the events since it, and prints only the best
@@ -210,12 +214,22 @@ def cursor(cfg: Config) -> list[str]:
     return [".cursor/rules/trail.mdc", ".cursor/hooks.json"]
 
 
+def gemini(cfg: Config) -> list[str]:
+    write_block(cfg.root / "AGENTS.md", instructions(cfg))
+    p = cfg.root / "GEMINI.md"
+    existing = p.read_text(encoding="utf-8") if p.is_file() else ""
+    if BEGIN not in existing and re.search(r"(?m)^\s*@(?:\./)?AGENTS\.md\s*$", existing):
+        return ["AGENTS.md"]
+    write_block(p, "@./AGENTS.md")
+    return ["AGENTS.md", "GEMINI.md"]
+
+
 def agents(cfg: Config) -> list[str]:
     write_block(cfg.root / "AGENTS.md", instructions(cfg))
     return ["AGENTS.md"]
 
 
-WRITERS = {"claude": claude, "codex": codex, "cursor": cursor, "agents": agents}
+WRITERS = {"claude": claude, "codex": codex, "cursor": cursor, "gemini": gemini, "agents": agents}
 
 
 def init_agent(cfg: Config, agent: str) -> list[str]:

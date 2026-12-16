@@ -74,6 +74,21 @@ def test_remind_lists_tags_with_no_snapshot(repo: Path, cfg: config.Config) -> N
     assert r.tags == ["v0.4.0"] and "v0.4.0" in r.text(cfg)
 
 
+def test_remind_skips_tags_at_or_before_snapshots_after_tag(repo: Path) -> None:
+    merge_pr(repo, 700, {"a.txt": "a", "docs/trail/events/0700-a.md": GOOD})
+    g(repo, "tag", "v0.1.64")
+    g(repo, "tag", "v0.1.65")
+    write(repo, ".trail.toml", (repo / ".trail.toml").read_text() + '\n[snapshots]\nafter_tag = "v0.1.65"\n')
+    g(repo, "commit", "-qam", "after_tag")
+    origin(repo)
+    cfg = config.load(repo)
+    r = remind.remind(repo, cfg, None, days=30, fetch=False)
+    assert r.tags == [] and not r
+    g(repo, "tag", "v0.1.66")
+    r = remind.remind(repo, cfg, None, days=30, fetch=False)
+    assert r.tags == ["v0.1.66"] and "v0.1.66" in r.text(cfg)
+
+
 def test_the_remind_command(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
     merge_pr(repo, 700, {"a.txt": "a"})
     origin(repo)
@@ -164,7 +179,55 @@ def test_hooks_do_nothing_outside_a_trail_repository(tmp_path: Path) -> None:
     plain.mkdir()
     g(plain, "init", "-q")
     assert hook.handle({"hook_event_name": "Stop"}, plain, agent="codex") is None
+    assert hook.handle({"hook_event_name": "SessionStart", "source": "startup"}, plain, agent="claude") is None
+    assert hook.handle({"hook_event_name": "SessionStart", "source": "startup"}, plain, agent="codex") is None
     assert hook.handle({"hook_event_name": "stop"}, plain, agent="cursor") is None
+    assert hook.handle({"hook_event_name": "sessionStart"}, plain, agent="cursor") is None
+
+
+def test_session_start_adds_recall_instruction_and_digest_for_claude_codex_and_cursor(repo: Path, tmp_path: Path) -> None:
+    write(repo, "docs/trail/events/0700-cache.md", GOOD)
+    # Claude: startup, compact, and resume all receive the recall instruction and digest
+    for src in ("startup", "compact", "resume"):
+        out = hook.handle({"hook_event_name": "SessionStart", "source": src, "transcript_path": ""}, repo, agent="claude")
+        assert out is not None
+        ctx = str(out["hookSpecificOutput"]["additionalContext"])
+        assert "trail recall" in ctx and "before changing anything" in ctx.lower()
+        assert "0700-cache" in ctx and "stale cache" in ctx
+    # Codex: startup, compact, and resume
+    for src in ("startup", "compact", "resume"):
+        out = codex(repo, "SessionStart", source=src)
+        assert out is not None
+        ctx = str(out["hookSpecificOutput"]["additionalContext"])
+        assert "trail recall" in ctx and "0700-cache" in ctx
+    # Cursor: sessionStart returns additional_context
+    cur = cursor(repo, "sessionStart", session_id="x")
+    assert cur is not None
+    cctx = str(cur["additional_context"])
+    assert "trail recall" in cctx and "0700-cache" in cctx
+    # Turning the digest off keeps the recall instruction and drops the digest
+    write(repo, ".trail.toml", (repo / ".trail.toml").read_text() + "\n[hooks]\ndigest_chars = 0\n")
+    for ag, ev, key in (
+        ("claude", "SessionStart", "hookSpecificOutput"),
+        ("codex", "SessionStart", "hookSpecificOutput"),
+        ("cursor", "sessionStart", "additional_context"),
+    ):
+        out = hook.handle({"hook_event_name": ev, "source": "startup"}, repo, agent=ag)
+        assert out is not None
+        txt = str(out[key])
+        assert "trail recall" in txt and "0700-cache" not in txt
+
+
+def test_claude_session_start_after_compact_keeps_missing_event_reminder(repo: Path, tmp_path: Path) -> None:
+    merge_pr(repo, 700, {"a.txt": "a"})
+    origin(repo)
+    write(repo, "docs/trail/events/0699-prior.md", GOOD.replace("700", "699"))
+    t = tmp_path / "s.jsonl"
+    t.write_text(json.dumps({"message": {"content": [{"type": "tool_use", "input": {"command": "gh pr merge 700"}}]}}) + "\n")
+    out = hook.handle({"hook_event_name": "SessionStart", "source": "compact", "transcript_path": str(t)}, repo, agent="claude")
+    assert out is not None
+    ctx = str(out["hookSpecificOutput"]["additionalContext"])
+    assert "trail recall" in ctx and "0699-prior" in ctx and "#700" in ctx
 
 
 # ---- trail init --agent -----------------------------------------------------------------
@@ -206,6 +269,34 @@ def test_init_agent_cursor_writes_the_rule_and_hooks(repo: Path) -> None:
     assert data["version"] == 1
     assert set(data["hooks"]) == {"afterShellExecution", "stop", "sessionStart", "sessionEnd"}
     assert (repo / "AGENTS.md").read_text().count(integrations.BEGIN) == 1
+
+
+def test_init_agent_gemini_writes_agents_md_and_gemini_md_import(repo: Path) -> None:
+    write(repo, "GEMINI.md", "# Project Gemini Notes\n\nKeep builds green.\n")
+    for _ in range(2):
+        assert main(["--root", str(repo), "init", "--agent", "gemini"]) == 0
+    agents_text = (repo / "AGENTS.md").read_text()
+    gemini_text = (repo / "GEMINI.md").read_text()
+    assert agents_text.count(integrations.BEGIN) == 1
+    assert gemini_text.startswith("# Project Gemini Notes\n\nKeep builds green.\n")
+    assert gemini_text.count(integrations.BEGIN) == 1
+    assert "@./AGENTS.md" in gemini_text
+
+
+def test_init_agent_gemini_skips_duplicate_manual_import(repo: Path) -> None:
+    write(repo, "GEMINI.md", "# Notes\n\n@AGENTS.md\n")
+    assert main(["--root", str(repo), "init", "--agent", "gemini"]) == 0
+    assert (repo / "GEMINI.md").read_text() == "# Notes\n\n@AGENTS.md\n"
+    assert (repo / "AGENTS.md").read_text().count(integrations.BEGIN) == 1
+
+
+def test_agents_md_block_opens_with_mandatory_recall_rule(repo: Path) -> None:
+    assert main(["--root", str(repo), "init", "--agent", "agents"]) == 0
+    lines = [line.strip() for line in (repo / "AGENTS.md").read_text().splitlines() if line.strip()]
+    # After the begin marker and heading, the very first instruction is the mandatory recall rule.
+    heading_idx = lines.index("## The agent trail")
+    first_rule = " ".join(lines[heading_idx + 1 : heading_idx + 4])
+    assert "MANDATORY" in first_rule and "trail recall" in first_rule
 
 
 def test_init_agent_in_a_new_repository_writes_the_config_too(tmp_path: Path) -> None:

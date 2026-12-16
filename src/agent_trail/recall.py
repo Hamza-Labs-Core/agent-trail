@@ -195,6 +195,171 @@ def recall(cfg: Config, query: str, limit: int = 12, everything: bool = False) -
     return "\n".join(out)
 
 
+# ---- session-start digest -------------------------------------------------------------
+
+
+def _index_dates(index_body: str, cfg: Config) -> dict[str, tuple[str, int]]:
+    """Map each citation (`#N`, `iN`, event stem) found in a snapshot's Index table to (date, row)."""
+    out: dict[str, tuple[str, int]] = {}
+    file_re = cfg.file_re
+    for row, line in enumerate(index_body.splitlines()):
+        s = line.strip()
+        if not s.startswith("|") or not s.endswith("|"):
+            continue
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        if len(cells) < 2 or cells[0] == "Event" or set(cells[0]) <= {"-", " "}:
+            continue
+        stem, date = cells[0], cells[1]
+        if not core.DATE_RE.match(date):
+            continue
+        val = (date, row)
+        if stem not in out or val > out[stem]:
+            out[stem] = val
+        m = file_re.match(f"{stem}.md")
+        if m:
+            if m.group("pr"):
+                k = f"#{int(m.group('pr'))}"
+                if k not in out or val > out[k]:
+                    out[k] = val
+            if m.group("issue"):
+                k = f"{cfg.issue_prefix}{int(m.group('issue'))}"
+                if k not in out or val > out[k]:
+                    out[k] = val
+    return out
+
+
+def _item_rank(item: Item, idx: int, index_dates: dict[str, tuple[str, int]], cfg: Config) -> tuple[int, str, int, int]:
+    """Sort key for snapshot digest items: most-cited first, then newest, then earlier in the file."""
+    cites = {f"#{n}" if n else (i or d) for n, i, d in cfg.cite_re.findall(item.text)}
+    newest_date = ""
+    newest_num = 0
+    for c in cites:
+        d = index_dates[c][0] if c in index_dates else ""
+        if not d and c.startswith(cfg.day_prefix):
+            raw = c[len(cfg.day_prefix) : len(cfg.day_prefix) + 8]
+            if len(raw) == 8 and raw.isdigit():
+                d = f"{raw[:4]}-{raw[4:6]}-{raw[6:8]}"
+        if d > newest_date:
+            newest_date = d
+        num = 0
+        if c.startswith("#") and c[1:].isdigit():
+            num = int(c[1:])
+        elif c.startswith(cfg.issue_prefix) and c[len(cfg.issue_prefix) :].isdigit():
+            num = int(c[len(cfg.issue_prefix) :])
+        if num > newest_num:
+            newest_num = num
+    return (len(cites), newest_date, newest_num, -idx)
+
+
+def _event_first_line(doc: core.Doc) -> str:
+    """First non-empty line of an event's body (`What happened` first, else the first non-empty section)."""
+    names = ["What happened", *[s for s in doc.order if s != "What happened"]]
+    for name in names:
+        body = doc.sections.get(name, "")
+        for raw in body.splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            if line.startswith(("- ", "* ")):
+                line = line[2:].strip()
+            if line:
+                return line
+    return ""
+
+
+def _pack_digest(header: str, entries: list[str], limit: int) -> str:
+    """Join header + as many entries as fit in `limit` characters, with a short footer when clipped."""
+    if limit <= 0 or not entries:
+        return ""
+    if len(header) >= limit:
+        return header[:limit]
+    lines = [header]
+    used = len(header)
+    included = 0
+    total = len(entries)
+    for idx, entry in enumerate(entries):
+        rem = total - (idx + 1)
+        footer = f'\n({rem} more; run `trail recall "<topic>"`)' if rem > 0 else ""
+        if used + 1 + len(entry) + len(footer) <= limit:
+            lines.append(entry)
+            used += 1 + len(entry)
+            included += 1
+            continue
+        if included == 0:
+            rem0 = total - 1
+            footer0 = f'\n({rem0} more; run `trail recall "<topic>"`)' if rem0 > 0 else ""
+            avail = limit - used - 1 - len(footer0)
+            if avail >= 10:
+                lines.append(entry[: avail - 1].rstrip() + "…")
+                if footer0:
+                    lines.append(footer0.lstrip("\n"))
+            else:
+                # Try without footer if the limit is very small
+                avail_no_footer = limit - used - 1
+                if avail_no_footer >= 10:
+                    lines.append(entry[: avail_no_footer - 1].rstrip() + "…")
+        else:
+            rem_final = total - included
+            footer_final = f'({rem_final} more; run `trail recall "<topic>"`)'
+            if used + 1 + len(footer_final) <= limit:
+                lines.append(footer_final)
+        break
+    return "\n".join(lines)
+
+
+def digest(cfg: Config, max_chars: int | None = None) -> str:
+    """A short, bounded digest of the trail's lessons for SessionStart hooks.
+
+    Uses the current snapshot's lesson items when a current snapshot exists (most-cited and
+    newest first); before the first snapshot, uses the newest events' titles and first lines.
+    Returns "" when disabled (`max_chars <= 0`) or when the trail has no lessons yet.
+    """
+    limit = cfg.digest_chars if max_chars is None else max_chars
+    if limit <= 0:
+        return ""
+    cur = cfg.root / cfg.current
+    if cur.is_file():
+        try:
+            text = cur.read_text(encoding="utf-8")
+            doc = core.parse(cfg.current, text)
+            items = snapshot_items(cfg.current, text)
+        except (OSError, core.TrailError):
+            items = []
+            doc = None
+        if items and doc is not None:
+            idx_dates = _index_dates(doc.sections.get("Index", ""), cfg)
+            ranked = sorted(
+                enumerate(items),
+                key=lambda pair: _item_rank(pair[1], pair[0], idx_dates, cfg),
+                reverse=True,
+            )
+            entries = [f"- [{it.label()}] {it.text}" for _, it in ranked]
+            return _pack_digest(f"Trail digest ({cfg.current}; newest & most-cited):", entries, limit)
+    events = _event_files(cfg)
+    if not events:
+        return ""
+    parsed: list[tuple[tuple[str, int, str], str]] = []
+    for path, text in events.items():
+        try:
+            doc = core.parse(path, text)
+        except core.TrailError:
+            continue
+        stem = Path(path).stem
+        date = str(doc.meta.get("date", ""))
+        pr = doc.meta.get("pr")
+        issue = doc.meta.get("issue")
+        num = pr if isinstance(pr, int) else (issue if isinstance(issue, int) else 0)
+        title = str(doc.meta.get("title", "")).strip() or stem
+        first = _event_first_line(doc)
+        line = f"- {stem}: {title} — {first}" if first and first != title else f"- {stem}: {title}"
+        parsed.append(((date, num, stem), line))
+    if not parsed:
+        return ""
+    parsed.sort(key=lambda pair: pair[0], reverse=True)
+    entries = [line for _, line in parsed]
+    return _pack_digest(f"Trail digest ({len(parsed)} event(s), newest first):", entries, limit)
+
+
 # ---- duplicates -----------------------------------------------------------------------
 
 

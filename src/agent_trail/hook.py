@@ -13,8 +13,9 @@ it merged? One handler, an adapter per agent; the question itself is remind.py's
 What each does:
   stop             once per stop (stop_hook_active, Cursor's loop_count), asks the session to
                    write the missing events now
-  session start    at startup, lists what earlier sessions in this repository left
-                   unwritten; after a compact or resume (Claude, Codex), reminds the session
+  session start    tells the session to run `trail recall` before changing anything, adds a
+                   bounded digest of the trail's lessons (hooks.digest_chars), and reminds about
+                   unwritten events (earlier sessions on startup; this session on compact/resume)
   pre-compact      (Claude) tells the user, before the details are compacted away
   session end      logs what is still unwritten, for the next session's start
 
@@ -31,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from . import config as config_mod
+from . import recall
 from . import remind as R
 from .config import Config
 
@@ -72,15 +74,34 @@ def merge_commands(paths: list[Path]) -> set[int]:
 # ---- the handler ----------------------------------------------------------------------
 
 
-def _start_context(repo: Path, cfg: Config) -> str:
-    left = R.earlier_unwritten(repo, cfg)
-    if not left:
-        return ""
-    rows = "; ".join(f"{', '.join('#' + str(n) for n in prs)} (session {s})" for s, prs in left)
+def _recall_instruction() -> str:
     return (
-        f"Trail: earlier sessions merged pull requests with no trail event: {rows}. "
-        "Write their events from the PRs and their diffs if this session has the context."
+        f"Trail: this repository has an agent trail ({config_mod.CONFIG_NAME}). "
+        'Before changing anything, run `trail recall "<words about your task>"` to read the '
+        "relevant lessons, and run it again whenever your work moves into a new area."
     )
+
+
+def _start_context(repo: Path, cfg: Config, *, earlier: bool = True, extra: str = "") -> str:
+    parts = [_recall_instruction()]
+    if cfg.digest_chars > 0:
+        try:
+            d = recall.digest(cfg, cfg.digest_chars)
+        except Exception:
+            d = ""
+        if d:
+            parts.append(d)
+    if earlier:
+        left = R.earlier_unwritten(repo, cfg)
+        if left:
+            rows = "; ".join(f"{', '.join('#' + str(n) for n in prs)} (session {s})" for s, prs in left)
+            parts.append(
+                f"Trail: earlier sessions merged pull requests with no trail event: {rows}. "
+                "Write their events from the PRs and their diffs if this session has the context."
+            )
+    if extra:
+        parts.append(extra)
+    return "\n\n".join(parts)
 
 
 def _command(data: dict[str, Any]) -> str:
@@ -110,17 +131,21 @@ def handle(data: dict[str, Any], repo: Path, cfg: Config | None = None, agent: s
 
 def _claude(data: dict[str, Any], repo: Path, cfg: Config, event: str) -> dict[str, Any] | None:
     session = str(data.get("session_id", ""))
-    if event == "SessionStart" and data.get("source") == "startup":
-        ctx = _start_context(repo, cfg)
+    tp = str(data.get("transcript_path", ""))
+    if event == "SessionStart":
+        source = str(data.get("source") or "")
+        if source in ("", "startup"):
+            ctx = _start_context(repo, cfg, earlier=True)
+        else:
+            prs = R.unwritten(repo, cfg, merge_commands(transcripts(Path(tp)))) if tp else []
+            ctx = _start_context(repo, cfg, earlier=False, extra=R.describe(prs, cfg) if prs else "")
         return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}} if ctx else None
-    prs = R.unwritten(repo, cfg, merge_commands(transcripts(Path(str(data.get("transcript_path", ""))))))
+    prs = R.unwritten(repo, cfg, merge_commands(transcripts(Path(tp)))) if tp else []
     if not prs:
         return None
     msg = R.describe(prs, cfg)
     if event == "Stop":
         return None if data.get("stop_hook_active") else {"decision": "block", "reason": msg}
-    if event == "SessionStart":
-        return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": msg}}
     if event == "SessionEnd":
         R.remember_unwritten(repo, session, prs, "claude")
     return {"systemMessage": msg}
@@ -132,11 +157,12 @@ def _codex(data: dict[str, Any], repo: Path, cfg: Config, event: str) -> dict[st
         R.record_merges(repo, session, R.merge_numbers(_command(data)))
         return None
     if event == "SessionStart":
-        if data.get("source") == "startup":
-            ctx = _start_context(repo, cfg)
+        source = str(data.get("source") or "")
+        if source in ("", "startup"):
+            ctx = _start_context(repo, cfg, earlier=True)
         else:
             prs = R.unwritten(repo, cfg, R.recorded_merges(repo, session))
-            ctx = R.describe(prs, cfg) if prs else ""
+            ctx = _start_context(repo, cfg, earlier=False, extra=R.describe(prs, cfg) if prs else "")
         return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}} if ctx else None
     if event == "Stop":
         if data.get("stop_hook_active"):
@@ -157,7 +183,7 @@ def _cursor(data: dict[str, Any], repo: Path, cfg: Config, event: str) -> dict[s
         R.record_merges(repo, session, R.merge_numbers(_command(data)))
         return {}
     if event == "sessionStart":
-        ctx = _start_context(repo, cfg)
+        ctx = _start_context(repo, cfg, earlier=True)
         return {"additional_context": ctx} if ctx else {}
     if event == "stop":
         if int(data.get("loop_count") or 0) > 0:

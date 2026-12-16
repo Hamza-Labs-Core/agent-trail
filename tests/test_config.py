@@ -17,6 +17,7 @@ def test_no_file_gives_the_defaults(tmp_path: Path) -> None:
     assert not cfg.found
     assert (cfg.events, cfg.snapshots, cfg.current) == ("docs/trail/events", "docs/trail/snapshots", "docs/trail/current.md")
     assert cfg.main_ref == "origin/main" and cfg.missing_after == 0 and not cfg.owner_quotes
+    assert cfg.after_tag == "" and cfg.digest_chars == 3000
     assert cfg.trail_only_paths == ("docs/trail/events/**", "docs/trail/snapshots/**", "docs/trail/current.md")
 
 
@@ -39,6 +40,10 @@ def test_the_template_parses_to_the_defaults(tmp_path: Path) -> None:
         ("[events]\npr_digits = 0\n", "1 to 9"),
         ("[paths]\nevents = '../x'\n", "inside the repository"),
         ("[paths]\nevents = '/abs'\n", "inside the repository"),
+        ("[snapshots]\nafter_tag = '0.1.65'\n", "snapshots.after_tag must be vX.Y.Z"),
+        ("[snapshots]\ntag_prefix = 'rel-'\nafter_tag = 'v0.1.65'\n", "snapshots.after_tag must be rel-X.Y.Z"),
+        ("[hooks]\ndigest_chars = -1\n", "hooks.digest_chars must be 0 (off) or more"),
+        ("[hooks]\ndigest_chars = true\n", "hooks.digest_chars must be a int"),
         ("[paths\n", ".trail.toml"),
     ],
 )
@@ -70,6 +75,14 @@ pr_digits = 5
 issue_prefix = "iss"
 day_prefix = "day"
 missing_after = 1_000
+
+[snapshots]
+tag_prefix = "rel-"
+after_tag = "rel-0.1.65"
+budget = 25000
+
+[hooks]
+digest_chars = 1500
 
 [checks]
 default_secrets = false
@@ -107,6 +120,7 @@ def test_the_fallback_reader_is_used_without_tomllib(tmp_path: Path, monkeypatch
     monkeypatch.setattr(_toml, "_tomllib", None)
     cfg = config.parse(SAMPLE, tmp_path)
     assert cfg.pr_digits == 5 and cfg.main_ref == "upstream/trunk"
+    assert cfg.after_tag == "rel-0.1.65" and cfg.digest_chars == 1500
 
 
 def test_custom_naming_reaches_the_checker(tmp_path: Path) -> None:
