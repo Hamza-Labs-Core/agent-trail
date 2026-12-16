@@ -1734,3 +1734,169 @@ def test_round4_antigravity_credits_only_from_documented_result_field(repo: Path
         agent="antigravity",
     )
     assert remind.has_recalled(repo, "ag-field-only")
+
+
+def test_round5_concurrent_cursor_hooks_preserve_all_pending_entries_and_lock_timeout_fails_closed(
+    tmp_path: Path, state: Path
+) -> None:
+    """Regression (round 5 blocker 1): concurrent Cursor hook processes serialize pending_cwd via flock and fail closed on lock timeout."""
+    repo_a = _make_trail_repo(tmp_path / "repo_a")
+    repo_b = _make_trail_repo(tmp_path / "repo_b")
+    env = {**os.environ, "PYTHONPATH": str(SRC), "AGENT_TRAIL_STATE_DIR": str(state)}
+
+    # Launch 12 real concurrent OS processes running Cursor beforeShellExecution in the same (session, generation).
+    procs: list[tuple[str, Path, subprocess.Popen[str]]] = []
+    for i in range(12):
+        target = repo_a if i % 2 == 0 else repo_b
+        cmd = f'trail recall "topic-{i}"'
+        payload = json.dumps(
+            {
+                "hook_event_name": "beforeShellExecution",
+                "conversation_id": "cu-concurrent",
+                "generation_id": "gen-conc",
+                "workspace_roots": [str(repo_a), str(repo_b)],
+                "cwd": str(target),
+                "command": cmd,
+            }
+        )
+        p = subprocess.Popen(
+            [sys.executable, "-m", "agent_trail", "hook", "--agent", "cursor"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        assert p.stdin is not None
+        p.stdin.write(payload)
+        p.stdin.close()
+        procs.append((cmd, target, p))
+
+    for _, _, p in procs:
+        out, _ = p.communicate(timeout=20)
+        assert p.returncode == 0
+        assert json.loads(out) == {"permission": "allow"}
+
+    # Every single one of the 12 concurrent pending entries must survive and pop its exact cwd.
+    for cmd, target, _ in procs:
+        assert remind.pop_pending_cwd("cu-concurrent", "gen-conc", cmd) == target.resolve(), cmd
+
+    # When another process holds an exclusive flock on the .lock file, lock acquisition times out
+    # cleanly: record returns False, pop returns None (no credit), and edits are never blocked.
+    if sys.platform != "win32":
+        assert remind.record_pending_cwd("cu-locked", "gen-lk", 'trail recall "lock"', repo_b)
+        lock_file = remind._pending_cwd_file("cu-locked", "gen-lk").with_suffix(".lock")
+        holder = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import fcntl, sys, time; "
+                    "f = open(sys.argv[1], 'a+'); "
+                    "fcntl.flock(f.fileno(), fcntl.LOCK_EX); "
+                    "print('LOCKED', flush=True); "
+                    "sys.stdin.readline()"
+                ),
+                str(lock_file),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert holder.stdout is not None and holder.stdout.readline().strip() == "LOCKED"
+            assert remind.pop_pending_cwd("cu-locked", "gen-lk", 'trail recall "lock"', lock_timeout=0.05) is None
+            assert not remind.record_pending_cwd("cu-locked", "gen-lk", 'trail recall "other"', repo_a, lock_timeout=0.05)
+        finally:
+            if holder.stdin is not None:
+                holder.stdin.close()
+            holder.wait(timeout=5)
+        # Once unlocked, the untouched entry is still intact and pops cleanly.
+        assert remind.pop_pending_cwd("cu-locked", "gen-lk", 'trail recall "lock"') == repo_b.resolve()
+
+
+def test_round5_uv_project_and_output_redirections_gate_original_repo(tmp_path: Path) -> None:
+    """Regression (round 5 blocker 2): `uv --project` and output redirections / `tee` targeting uncredited A are denied while real B-only commands stay allowed."""
+    repo_a = _make_trail_repo(tmp_path / "repo_a")
+    repo_b = _make_trail_repo(tmp_path / "repo_b")
+    remind.record_recall(repo_b, "s-r5-b")
+
+    # Commands running from uncredited A that write into A must be DENIED even though B is credited.
+    for cmd in (
+        f'uv run --project "{repo_b}" --no-sync ruff format main.py',
+        f'uv run --project="{repo_b}" ruff format main.py',
+        f'git -C "{repo_b}" status --short > status.txt',
+        f'git -C "{repo_b}" status --short >> status.txt',
+        f'git -C "{repo_b}" status --short &> status.txt',
+        f'git -C "{repo_b}" status --short >| status.txt',
+        f'git -C "{repo_b}" status --short | tee status.txt',
+    ):
+        out = hook.handle(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "s-r5-b",
+                "cwd": str(repo_a),
+                "tool_name": "Bash",
+                "tool_input": {"command": cmd},
+            },
+            repo_a,
+            agent="claude",
+        )
+        assert out is not None and out["hookSpecificOutput"]["permissionDecision"] == "deny", cmd
+
+    # Real B-only commands (including `--directory`, redirect into B, tee into B, cd into B + redirect) stay ALLOWED.
+    for allowed in (
+        f'uv --directory "{repo_b}" run --no-sync ruff format main.py',
+        f'git -C "{repo_b}" status --short > "{repo_b}/status.txt"',
+        f'git -C "{repo_b}" status --short | tee "{repo_b}/status.txt"',
+        f'cd "{repo_b}" && git status --short > status.txt',
+    ):
+        assert (
+            hook.handle(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "session_id": "s-r5-b",
+                    "cwd": str(repo_a),
+                    "tool_name": "Bash",
+                    "tool_input": {"command": allowed},
+                },
+                repo_a,
+                agent="claude",
+            )
+            is None
+        ), allowed
+
+
+def test_round5_script_runners_extra_args_and_git_grep_pager_denied() -> None:
+    """Regressions (round 5 blocker 3 & follow-up): script runners disallow extra args / --fix / --write; git grep denies -O<cmd>."""
+    for allowed in (
+        "npm test",
+        "pnpm test",
+        "yarn test",
+        "bun test",
+        "npm run test",
+        "npm run lint",
+        "pnpm run typecheck",
+        "yarn run check",
+        "git grep foo",
+        "git grep -n foo",
+        "git grep -- -Ovim",
+    ):
+        assert hook.is_readonly_shell(allowed), allowed
+
+    for blocked in (
+        "npm run lint -- --fix",
+        "npm run lint --write",
+        "npm test -- --fix",
+        "npm test -- -u",
+        "pnpm run lint --fix",
+        "yarn run test --watch",
+        "bun run lint --extra",
+        "pytest --fix",
+        "jest --write",
+        "git grep -O vim foo",
+        "git grep -Ovim foo",
+        "git grep -nOvim foo",
+        "git grep --open-files-in-pager=vim foo",
+    ):
+        assert not hook.is_readonly_shell(blocked), blocked

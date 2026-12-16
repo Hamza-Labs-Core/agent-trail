@@ -129,9 +129,6 @@ _READONLY_SIMPLE_CMDS = {
     "ack",
     "jq",
     "locate",
-    "pytest",
-    "jest",
-    "vitest",
 }
 
 _GIT_READONLY_SUBS = {
@@ -366,6 +363,16 @@ def _split_shell_ops(cmd: str) -> list[tuple[str, str]] | None:
             buf.append(ch)
             i += 1
             continue
+        if ch == "&" and i + 1 < n and cmd[i + 1] == ">":
+            # Combined stdout+stderr redirect (`&>`, `&>>`), not backgrounding `&`.
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "|" and buf and buf[-1] == ">":
+            # Noclobber redirect (`>|`), not pipe `|`.
+            buf.append(ch)
+            i += 1
+            continue
         if ch in ";\n|&":
             if ch in "|&" and i + 1 < n and cmd[i + 1] == ch:
                 nxt_op = ch + ch
@@ -586,7 +593,14 @@ def _is_readonly_git(args: list[str]) -> bool:
     if sub in ("diff", "log", "show"):
         return not any(a == "--output" or a.startswith("--output=") for a in rest)
     if sub == "grep":
-        return not any(a in ("-O", "--open-files-in-pager") or a.startswith("--open-files-in-pager=") for a in rest)
+        for a in rest:
+            if a == "--":
+                break
+            if a in ("-O", "--open-files-in-pager") or a.startswith(("-O", "--open-files-in-pager=")):
+                return False
+            if a.startswith("-") and not a.startswith("--") and "O" in a[1:]:
+                return False
+        return True
     if sub in _GIT_READONLY_SUBS:
         return True
     if sub == "branch":
@@ -728,22 +742,23 @@ def _is_readonly_tokens(tokens: list[str]) -> bool:
             if mod == "mypy":
                 return not _mypy_has_write_flag(args[2:])
         return False
+    if prog in ("pytest", "jest", "vitest"):
+        return not any(a in ("--fix", "--write") or a.startswith(("--fix=", "--write=")) for a in args)
     if prog == "cargo":
-        if not args:
+        if not args or any(a in ("--fix", "--write") or a.startswith(("--fix=", "--write=")) for a in args[1:]):
             return False
-        if args[0] in ("test", "check"):
-            return True
-        if args[0] == "clippy":
-            return "--fix" not in args[1:]
-        return False
+        return args[0] in ("test", "check", "clippy")
     if prog in ("npm", "pnpm", "yarn", "bun"):
-        if not args:
-            return False
-        if args[0] == "test":
+        # Allow script runners ONLY with no extra arguments (any extra arg, `--fix`, `--write`, etc. needs recall).
+        if args == ["test"]:
             return True
-        return args[0] == "run" and len(args) >= 2 and args[1] in ("test", "typecheck", "lint", "check")
+        return len(args) == 2 and args[0] == "run" and args[1] in ("test", "typecheck", "lint", "check")
     if prog == "go":
-        return bool(args) and args[0] in ("test", "vet")
+        return (
+            bool(args)
+            and args[0] in ("test", "vet")
+            and not any(a in ("--fix", "--write") or a.startswith(("--fix=", "--write=")) for a in args[1:])
+        )
     if prog == "uv":
         # Only allow `uv run [flags] <readonly>` without `--directory`/`--project` targeting outside repos.
         i = 0
@@ -1373,13 +1388,133 @@ def _extract_edit_repos(data: dict[str, Any], cwd: Path) -> list[Path]:
     return repos
 
 
+def _extract_redirect_paths(seg: str) -> tuple[bool, list[str]]:
+    """Find file output redirections (`>`, `>>`, `>|`, `&>`, `&>>`, `<>`) outside quotes.
+
+    Returns `(has_file_redirect, paths)`; benign fd duplications (`2>&1`, `>&2`, `>&-`) and
+    `/dev/null` are ignored.
+    """
+    has_redir = False
+    paths: list[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(seg)
+    while i < n:
+        ch = seg[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        is_out = False
+        if ch == "&" and i + 1 < n and seg[i + 1] == ">":
+            i += 3 if (i + 2 < n and seg[i + 2] == ">") else 2
+            is_out = True
+        elif ch == "<" and i + 1 < n and seg[i + 1] == ">":
+            i += 2
+            is_out = True
+        elif ch == ">":
+            if i + 1 < n and seg[i + 1] == "&":
+                j = i + 2
+                while j < n and seg[j] in " \t":
+                    j += 1
+                k = j
+                while k < n and seg[k].isdigit():
+                    k += 1
+                is_fd_num = k > j and (k == n or seg[k] in " \t;&|<>")
+                is_fd_close = j < n and seg[j] == "-" and (j + 1 == n or seg[j + 1] in " \t;&|<>")
+                if is_fd_num or is_fd_close:
+                    i = k if is_fd_num else j + 1
+                    continue
+                i += 2
+                is_out = True
+            elif i + 1 < n and seg[i + 1] in ">|":
+                i += 2
+                is_out = True
+            else:
+                i += 1
+                is_out = True
+        if not is_out:
+            i += 1
+            continue
+        while i < n and seg[i] in " \t":
+            i += 1
+        word: list[str] = []
+        w_single = False
+        w_double = False
+        while i < n:
+            c = seg[i]
+            if w_single:
+                if c == "'":
+                    w_single = False
+                else:
+                    word.append(c)
+                i += 1
+                continue
+            if w_double:
+                if c == "\\" and i + 1 < n:
+                    word.append(seg[i + 1])
+                    i += 2
+                    continue
+                if c == '"':
+                    w_double = False
+                else:
+                    word.append(c)
+                i += 1
+                continue
+            if c in " \t<>;&|":
+                break
+            if c == "\\" and i + 1 < n:
+                word.append(seg[i + 1])
+                i += 2
+                continue
+            if c == "'":
+                w_single = True
+                i += 1
+                continue
+            if c == '"':
+                w_double = True
+                i += 1
+                continue
+            word.append(c)
+            i += 1
+        target = "".join(word).strip()
+        if target == "/dev/null":
+            continue
+        has_redir = True
+        if target:
+            paths.append(target)
+    return has_redir, paths
+
+
 def _shell_target_repos(data: dict[str, Any], cmd: str, default_repo: Path, cwd: Path) -> list[Path]:
     """Return the repository/repositories actually targeted by a shell command (`cwd`,
     `tool_input.dir_path`, `cd`/`pushd`, `env -C`/`--chdir`, `uv --directory`/`--project`,
-    `git [globals] -C`/`--git-dir`/`--work-tree`).
+    `git [globals] -C`/`--git-dir`/`--work-tree`, output redirections, and `tee` file outputs).
 
     Gates only on the repos the command's segments actually target, so a command aimed solely at
-    repo B after recalling B is not blocked by an uncredited repo A.
+    repo B after recalling B is not blocked by an uncredited repo A, while writes into A (such as
+    `uv run --project ../B ...` or `git -C ../B ... > status.txt`) still include A.
     """
     repos: list[Path] = []
 
@@ -1399,6 +1534,15 @@ def _shell_target_repos(data: dict[str, Any], cmd: str, default_repo: Path, cwd:
         s = seg.strip()
         while s.startswith("(") and s.endswith(")"):
             s = s[1:-1].strip()
+        # Any output redirection writes relative to the shell's cur_dir, regardless of `-C` / `--directory`.
+        has_redir, redir_paths = _extract_redirect_paths(s)
+        if has_redir:
+            if not redir_paths:
+                add_dir(cur_dir)
+            else:
+                for rp in redir_paths:
+                    resolved = _resolve_dir(cur_dir, rp)
+                    add_dir(resolved if resolved is not None else cur_dir)
         try:
             tokens = shlex.split(s)
         except ValueError:
@@ -1415,6 +1559,19 @@ def _shell_target_repos(data: dict[str, Any], cmd: str, default_repo: Path, cwd:
             if nxt is not None:
                 cur_dir = nxt
             else:
+                add_dir(cur_dir)
+            continue
+        if prog == "tee":
+            tee_files = [
+                t
+                for t in _strip_safe_redirects(tokens[1:])
+                if t != "-" and not t.startswith("-") and t != "/dev/null" and ">" not in t and "<" not in t
+            ]
+            if tee_files:
+                for tf in tee_files:
+                    resolved = _resolve_dir(cur_dir, tf)
+                    add_dir(resolved if resolved is not None else cur_dir)
+            elif not has_redir:
                 add_dir(cur_dir)
             continue
         seg_dir = cur_dir
@@ -1456,19 +1613,30 @@ def _shell_target_repos(data: dict[str, Any], cmd: str, default_repo: Path, cwd:
             if p == "uv":
                 j = i + 1
                 while j < len(tokens):
-                    if tokens[j] in ("--directory", "--project") and j + 1 < len(tokens):
+                    if tokens[j] == "--directory" and j + 1 < len(tokens):
                         nxt = _resolve_dir(seg_dir, tokens[j + 1])
                         if nxt is not None:
                             seg_dir = nxt
                             seg_targets.append(nxt)
                             seg_replaces_cwd = True
                         j += 2
-                    elif tokens[j].startswith(("--directory=", "--project=")):
+                    elif tokens[j].startswith("--directory="):
                         nxt = _resolve_dir(seg_dir, tokens[j].split("=", 1)[1])
                         if nxt is not None:
                             seg_dir = nxt
                             seg_targets.append(nxt)
                             seg_replaces_cwd = True
+                        j += 1
+                    elif tokens[j] == "--project" and j + 1 < len(tokens):
+                        # `--project` selects the project env without changing cwd: keep cur_dir as a target too.
+                        nxt = _resolve_dir(seg_dir, tokens[j + 1])
+                        if nxt is not None:
+                            seg_targets.append(nxt)
+                        j += 2
+                    elif tokens[j].startswith("--project="):
+                        nxt = _resolve_dir(seg_dir, tokens[j].split("=", 1)[1])
+                        if nxt is not None:
+                            seg_targets.append(nxt)
                         j += 1
                     else:
                         j += 1

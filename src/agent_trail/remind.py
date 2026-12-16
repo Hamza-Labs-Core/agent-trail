@@ -12,14 +12,24 @@ never hangs or fails a session.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import re
 import subprocess
+import sys
+import tempfile
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
+
+if sys.platform != "win32":
+    import fcntl
+else:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 
 from .config import Config
 from .core import MERGE_RE, TrailError, tags_without_snapshot
@@ -200,59 +210,127 @@ def _pending_cwd_file(session: str, call_id: str) -> Path:
     return STATE_DIR / "pending_cwd" / f"{_key(session, call_id)}.json"
 
 
-def record_pending_cwd(session: str, call_id: str, command: str, cwd: Path) -> None:
-    """Record a pending pre-hook `(command, cwd)` under `(session, call_id)` for post-hooks that omit cwd."""
-    if not session or not call_id or not command:
-        return
-    p = _pending_cwd_file(session, call_id)
-    entries: list[dict[str, str]] = []
-    try:
-        raw = json.loads(p.read_text(encoding="utf-8"))
-        if isinstance(raw, list):
-            entries = [
-                e for e in raw if isinstance(e, dict) and isinstance(e.get("command"), str) and isinstance(e.get("cwd"), str)
-            ]
-    except (OSError, ValueError):
-        entries = []
-    entries.append({"command": command, "cwd": str(cwd.resolve())})
-    entries = entries[-50:]
-    try:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(entries), encoding="utf-8")
-    except OSError:
-        pass
+@contextlib.contextmanager
+def _file_lock(lock_path: Path, timeout: float = 0.5) -> Iterator[bool]:
+    """Acquire an exclusive cross-process `fcntl.flock` on `lock_path` up to `timeout` seconds.
 
-
-def pop_pending_cwd(session: str, call_id: str, command: str) -> Path | None:
-    """Tie a post-hook to a pending pre-hook ONLY when unambiguous: exactly one pending entry
-    with the same `command` text in `(session, call_id)`. Otherwise returns None."""
-    if not session or not call_id or not command:
-        return None
-    p = _pending_cwd_file(session, call_id)
+    Yields True when the lock is held, False if acquiring timed out or failed. Never raises.
+    """
+    fh: Any = None
+    locked = False
     try:
-        raw = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(raw, list):
-        return None
-    entries = [e for e in raw if isinstance(e, dict) and isinstance(e.get("command"), str) and isinstance(e.get("cwd"), str)]
-    matches = [i for i, e in enumerate(entries) if e["command"] == command]
-    if not matches:
-        return None
-    # Remove matched entry (or all ambiguous duplicates so a second after-event can't false-match).
-    drop = set(matches)
-    remaining = [e for i, e in enumerate(entries) if i not in drop]
-    try:
-        if remaining:
-            p.write_text(json.dumps(remaining), encoding="utf-8")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = lock_path.open("a+", encoding="utf-8")
+        if fcntl is None:  # pragma: no cover
+            locked = True
         else:
-            p.unlink()
+            end = time.monotonic() + max(0.0, timeout)
+            while True:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= end:
+                        break
+                    time.sleep(0.005)
     except OSError:
-        pass
-    if len(matches) != 1:
+        locked = False
+    try:
+        yield locked
+    finally:
+        if fh is not None:
+            if locked and fcntl is not None:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+
+def _atomic_write_json(path: Path, payload: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def record_pending_cwd(session: str, call_id: str, command: str, cwd: Path, *, lock_timeout: float = 0.5) -> bool:
+    """Record a pending pre-hook `(command, cwd)` under `(session, call_id)` for post-hooks that omit cwd.
+
+    Serialized with a cross-process lock; returns False (failing closed for credit, never raising)
+    if the lock cannot be taken or the file cannot be written.
+    """
+    if not session or not call_id or not command:
+        return False
+    p = _pending_cwd_file(session, call_id)
+    with _file_lock(p.with_suffix(".lock"), timeout=lock_timeout) as locked:
+        if not locked:
+            return False
+        entries: list[dict[str, str]] = []
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                entries = [
+                    e for e in raw if isinstance(e, dict) and isinstance(e.get("command"), str) and isinstance(e.get("cwd"), str)
+                ]
+        except (OSError, ValueError):
+            entries = []
+        entries.append({"command": command, "cwd": str(cwd.resolve())})
+        entries = entries[-50:]
+        try:
+            _atomic_write_json(p, entries)
+            return True
+        except OSError:
+            return False
+
+
+def pop_pending_cwd(session: str, call_id: str, command: str, *, lock_timeout: float = 0.5) -> Path | None:
+    """Tie a post-hook to a pending pre-hook ONLY when unambiguous: exactly one pending entry
+    with the same `command` text in `(session, call_id)`. Otherwise returns None (including if
+    the cross-process lock cannot be acquired)."""
+    if not session or not call_id or not command:
         return None
-    val = entries[matches[0]]["cwd"].strip()
-    return Path(val) if val else None
+    p = _pending_cwd_file(session, call_id)
+    with _file_lock(p.with_suffix(".lock"), timeout=lock_timeout) as locked:
+        if not locked:
+            return None
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(raw, list):
+            return None
+        entries = [e for e in raw if isinstance(e, dict) and isinstance(e.get("command"), str) and isinstance(e.get("cwd"), str)]
+        matches = [i for i, e in enumerate(entries) if e["command"] == command]
+        if not matches:
+            return None
+        # Remove matched entry (or all ambiguous duplicates so a second after-event can't false-match).
+        drop = set(matches)
+        remaining = [e for i, e in enumerate(entries) if i not in drop]
+        try:
+            if remaining:
+                _atomic_write_json(p, remaining)
+            else:
+                p.unlink()
+        except OSError:
+            pass
+        if len(matches) != 1:
+            return None
+        val = entries[matches[0]]["cwd"].strip()
+        return Path(val) if val else None
 
 
 def _recall_file(repo: Path, session: str, deadline: float | None = None) -> Path:
