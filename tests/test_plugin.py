@@ -40,9 +40,9 @@ def test_the_python_package_version_matches() -> None:
     assert f'version = "{__version__}"' in text
 
 
-def test_the_hooks_file_wires_the_five_events_to_a_script_that_exists() -> None:
+def test_the_hooks_file_wires_the_six_events_to_a_script_that_exists() -> None:
     hooks = load("hooks/hooks.json")["hooks"]
-    assert set(hooks) == {"PreToolUse", "Stop", "PreCompact", "SessionStart", "SessionEnd"}
+    assert set(hooks) == {"PreToolUse", "PostToolUse", "Stop", "PreCompact", "SessionStart", "SessionEnd"}
     for groups in hooks.values():
         [group] = groups
         [h] = group["hooks"]

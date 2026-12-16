@@ -191,6 +191,17 @@ def test_find_root_walks_up_to_the_config(tmp_path: Path) -> None:
     assert config.find_root(deep) == tmp_path.resolve()
 
 
+def test_find_root_stops_at_nested_independent_git_repo_boundary(repo: Path) -> None:
+    """Regression (round 2 blocker 2): a nested git repo without .trail.toml must not inherit its parent's config."""
+    nested = repo / "nested"
+    nested.mkdir()
+    g(nested, "init", "-q", "-b", "main")
+    sub = nested / "src" / "pkg"
+    sub.mkdir(parents=True)
+    assert config.find_root(sub) == nested.resolve()
+    assert not config.load(config.find_root(sub)).found
+
+
 def test_custom_paths_and_trail_only_reach_missing_and_check(repo: Path) -> None:
     write(repo, ".trail.toml", "[paths]\nevents = 'notes/ev'\nsnapshots = 'notes/snap'\ncurrent = 'notes/now.md'\n")
     g(repo, "commit", "-qam", "config")

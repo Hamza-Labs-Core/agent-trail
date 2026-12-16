@@ -22,7 +22,20 @@ SRC = Path(__file__).resolve().parents[1] / "src"
 @pytest.fixture(autouse=True)
 def state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(remind, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    hook._WARNED_MEMORY.clear()
     return tmp_path / "state"
+
+
+def _make_trail_repo(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    g(path, "init", "-q", "-b", "main")
+    g(path, "config", "user.email", "t@example.invalid")
+    g(path, "config", "user.name", "t")
+    write(path, ".trail.toml", "[hooks]\nrequire_recall = true\n")
+    g(path, "add", "-A")
+    g(path, "commit", "-qm", "init")
+    return path
 
 
 def origin(repo: Path) -> None:
@@ -292,7 +305,7 @@ def test_session_start_isolates_malformed_utf8_and_part_failures(
 
 
 def test_session_start_caps_reminder_size_cleanly(repo: Path, state: Path) -> None:
-    """Regression (item 9): reminder has its own size cap and never slices mid-PR."""
+    """Regression (item 9 & round 2 follow-up 8): reminder never exceeds reminder_chars by even 1 char."""
     for i in range(60):
         remind.remember_unwritten(repo, f"session-long-id-{i:03d}", [8000 + i], "claude")
     write(repo, ".trail.toml", (repo / ".trail.toml").read_text() + "\n[hooks]\ndigest_chars = 0\nreminder_chars = 400\n")
@@ -304,6 +317,12 @@ def test_session_start_caps_reminder_size_cleanly(repo: Path, state: Path) -> No
     reminder_part = parts[1]
     assert len(reminder_part) <= 400
     assert "(+" in reminder_part and "more)" in reminder_part
+
+    # Exact-cap stress test across every limit when 1 session has 12 PRs (session count 1 vs omitted PR count 10+).
+    many_prs = [("s1", list(range(700, 715)))]
+    for lim in range(1, 350):
+        res = hook._format_earlier_reminder(many_prs, lim)
+        assert len(res) <= lim, (lim, len(res), res)
 
 
 def test_hook_honors_expired_deadline_without_running_git(repo: Path, state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -324,31 +343,62 @@ def test_hook_honors_expired_deadline_without_running_git(repo: Path, state: Pat
     assert out is not None and "trail recall" in str(out["hookSpecificOutput"]["additionalContext"])
 
 
-# ---- PreToolUse / BeforeTool recall enforcement (blocker 4) ---------------------------
+# ---- PreToolUse / BeforeTool recall enforcement (blockers 1-5) ------------------------
 
 
-def test_shell_write_and_recall_detection() -> None:
-    assert hook.is_recall_command('trail recall "postgres migrations"')
-    assert hook.is_recall_command('trail recall "a > b"') and not hook.is_writing_shell('trail recall "a > b"')
-    assert not hook.is_writing_shell("git status && git diff")
-    assert not hook.is_writing_shell("ls -la 2>/dev/null")
-    assert not hook.is_writing_shell("sed -n '1,10p' README.md")
-    assert not hook.is_writing_shell("python3 -c 'print(1 + 2)'")
-    for cmd in (
+def test_conservative_readonly_shell_allowlist() -> None:
+    """Regression (round 2 blocker 4): allow known read-only commands and test runners; deny anything unclassified."""
+    for ro in (
+        'trail recall "postgres migrations"',
+        'trail recall "a > b"',
+        "trail check",
+        "git status && git diff",
+        "git log -n 5 --oneline",
+        "git show HEAD",
+        "grep foo a.py",
+        "rg foo src/ | head -n 20",
+        "cat README.md",
+        "ls -la 2>/dev/null",
+        "tail -n 10 README.md",
+        "find src -name '*.py'",
+        "gh pr view 3",
+        "gh issue list",
+        "pytest",
+        "uv run --group dev pytest",
+        "uv run ruff check .",
+        "uv run ruff format --check .",
+        "cargo test",
+        "npm test",
+    ):
+        assert hook.is_readonly_shell(ro), ro
+
+    for blocked in (
+        "npm install",
+        "npm install lodash",
+        "uv run ruff format .",
+        "python3 - <<'EOF'\nfrom pathlib import Path\nPath('x').write_text('y')\nEOF",
+        "python3 -c \"import shutil; shutil.copyfile('a', 'b')\"",
         "echo hi > a.txt",
         "cat foo | tee bar.txt",
         "rm a.txt",
         "mv a.txt b.txt",
         "sed -i '' 's/a/b/' a.txt",
+        "find . -name '*.tmp' -delete",
+        "find . -exec rm {} \\;",
         "git commit -m 'msg'",
         "git -C /tmp checkout main",
-        "python3 -c \"open('a', 'w').write('x')\"",
+        "gh pr merge 3",
+        "trail init",
+        "trail section docs/trail/current.md Open --set part.md",
         "trail recall foo && echo evil > bar.py",
+        "trail recall foo && npm install",
+        "ls $(rm -f x)",
     ):
-        assert hook.is_writing_shell(cmd), cmd
+        assert not hook.is_readonly_shell(blocked), blocked
 
 
-def test_claude_pre_tool_use_enforces_recall_until_run_and_respects_config(repo: Path, tmp_path: Path) -> None:
+def test_claude_pre_and_post_tool_use_enforces_completed_topical_recall(repo: Path, tmp_path: Path) -> None:
+    """Regression (round 2 blocker 1): recall unlocks ONLY after completed, successful topical recall."""
     sid = "cl-enforce-1"
     # Read-only tools are always allowed before recall.
     assert hook.handle({"hook_event_name": "PreToolUse", "session_id": sid, "tool_name": "Read"}, repo, agent="claude") is None
@@ -360,14 +410,14 @@ def test_claude_pre_tool_use_enforces_recall_until_run_and_respects_config(repo:
         )
         is None
     )
-    # File-changing tools and writing Bash commands are denied until recall runs.
+    # File-changing tools and non-readonly Bash commands are denied until recall completes.
     for tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
         denied = hook.handle({"hook_event_name": "PreToolUse", "session_id": sid, "tool_name": tool}, repo, agent="claude")
         assert denied is not None
         hso = denied["hookSpecificOutput"]
         assert hso["hookEventName"] == "PreToolUse" and hso["permissionDecision"] == "deny"
         assert "trail recall" in hso["permissionDecisionReason"]
-    # Smuggled write chained with `trail recall` is ALSO denied and does NOT unlock recall.
+    # Smuggled write chained with `trail recall` is denied.
     smuggled = hook.handle(
         {
             "hook_event_name": "PreToolUse",
@@ -379,7 +429,8 @@ def test_claude_pre_tool_use_enforces_recall_until_run_and_respects_config(repo:
         agent="claude",
     )
     assert smuggled is not None and smuggled["hookSpecificOutput"]["permissionDecision"] == "deny"
-    # Clean `trail recall` is allowed and records the session as recalled.
+
+    # PreToolUse allows `trail recall "cache keys"` to run, but MUST NOT unlock edits yet!
     assert (
         hook.handle(
             {
@@ -393,17 +444,58 @@ def test_claude_pre_tool_use_enforces_recall_until_run_and_respects_config(repo:
         )
         is None
     )
+    assert not remind.has_recalled(repo, sid)
+    still_denied = hook.handle({"hook_event_name": "PreToolUse", "session_id": sid, "tool_name": "Edit"}, repo, agent="claude")
+    assert still_denied is not None and still_denied["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    # Failed (`--invalid`, exit 2), overview-only (`""`), and interrupted recalls do NOT unlock.
+    for cmd, resp in (
+        ("trail recall --invalid", {"stdout": "", "stderr": "usage: trail recall", "exit_code": 2}),
+        (
+            'trail recall ""',
+            {"stdout": "trail recall: 1 lessons in 1 events. Ask with a few words about the task.", "exit_code": 0},
+        ),
+        ('trail recall "cache"', {"stdout": "", "interrupted": True}),
+    ):
+        hook.handle(
+            {
+                "hook_event_name": "PostToolUse",
+                "session_id": sid,
+                "tool_name": "Bash",
+                "tool_input": {"command": cmd},
+                "tool_response": resp,
+            },
+            repo,
+            agent="claude",
+        )
+        assert not remind.has_recalled(repo, sid), cmd
+
+    # Completed successful topical recall (including zero matches!) unlocks edits.
+    hook.handle(
+        {
+            "hook_event_name": "PostToolUse",
+            "session_id": sid,
+            "tool_name": "Bash",
+            "tool_input": {"command": 'trail recall "cache keys"'},
+            "tool_response": {
+                "stdout": 'trail recall: nothing in 0 events matches "cache keys" (0 lessons searched)',
+                "exit_code": 0,
+            },
+        },
+        repo,
+        agent="claude",
+    )
     assert remind.has_recalled(repo, sid)
-    # Edits and writing Bash are now allowed for this session, while a different session is still blocked.
     assert hook.handle({"hook_event_name": "PreToolUse", "session_id": sid, "tool_name": "Edit"}, repo, agent="claude") is None
     assert (
         hook.handle(
-            {"hook_event_name": "PreToolUse", "session_id": sid, "tool_name": "Bash", "tool_input": {"command": "rm a.txt"}},
+            {"hook_event_name": "PreToolUse", "session_id": sid, "tool_name": "Bash", "tool_input": {"command": "npm install"}},
             repo,
             agent="claude",
         )
         is None
     )
+    # A different session is still blocked until it recalls.
     other = hook.handle({"hook_event_name": "PreToolUse", "session_id": "cl-other", "tool_name": "Edit"}, repo, agent="claude")
     assert other is not None and other["hookSpecificOutput"]["permissionDecision"] == "deny"
     # Turning hooks.require_recall = false disables enforcement.
@@ -414,26 +506,43 @@ def test_claude_pre_tool_use_enforces_recall_until_run_and_respects_config(repo:
     )
 
 
-def test_codex_cursor_gemini_and_antigravity_enforce_recall_until_run(repo: Path) -> None:
-    # Codex PreToolUse
+def test_codex_cursor_gemini_and_antigravity_require_post_tool_success(repo: Path) -> None:
+    """Regression (round 2 blockers 1 & 5): pre-tool never unlocks; failed post-tool never unlocks; Cursor returns explicit allow."""
+    ok_out = 'trail recall: 1 of 1 matching lessons for "auth" (1 events)'
+
+    # Codex: PreToolUse does not unlock; failed PostToolUse (nonzero exit) does not unlock; successful PostToolUse unlocks.
     cx_deny = codex(repo, "PreToolUse", tool_name="apply_patch")
     assert cx_deny is not None and cx_deny["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert codex(repo, "PreToolUse", tool_name="Bash", tool_input={"command": 'trail recall "auth"'}) is None
+    assert codex(repo, "PreToolUse", tool_name="apply_patch") is not None  # still denied!
+    codex(
+        repo,
+        "PostToolUse",
+        tool_name="Bash",
+        tool_input={"command": "trail recall --invalid"},
+        tool_response="Process exited with code 2\nusage: trail recall",
+    )
+    assert codex(repo, "PreToolUse", tool_name="apply_patch") is not None
+    codex(repo, "PostToolUse", tool_name="Bash", tool_input={"command": 'trail recall "auth"'}, tool_response=ok_out)
     assert codex(repo, "PreToolUse", tool_name="apply_patch") is None
 
-    # Cursor preToolUse + beforeShellExecution
+    # Cursor: explicit {"permission": "allow"} on allowed permission hooks; only afterShellExecution with recall output unlocks.
     cu_deny = cursor(repo, "preToolUse", tool_name="Write")
     assert cu_deny is not None and cu_deny["permission"] == "deny" and "trail recall" in str(cu_deny["agent_message"])
-    cu_sh = cursor(repo, "beforeShellExecution", command="echo x > f.txt")
+    cu_sh = cursor(repo, "beforeShellExecution", command="npm install lodash")
     assert cu_sh is not None and cu_sh["permission"] == "deny"
-    assert cursor(repo, "beforeShellExecution", command='trail recall "ui"') == {}
-    assert cursor(repo, "preToolUse", tool_name="Write") == {}
+    assert cursor(repo, "beforeShellExecution", command='trail recall "ui"') == {"permission": "allow"}
+    assert cursor(repo, "preToolUse", tool_name="Write")["permission"] == "deny"  # not unlocked yet!
+    assert cursor(repo, "afterShellExecution", command='trail recall ""', output="Ask with a few words about the task.") == {}
+    assert cursor(repo, "preToolUse", tool_name="Write")["permission"] == "deny"
+    assert cursor(repo, "afterShellExecution", command='trail recall "ui"', output=ok_out) == {}
+    assert cursor(repo, "preToolUse", tool_name="Write") == {"permission": "allow"}
 
-    # Gemini CLI BeforeTool / AfterTool
+    # Gemini CLI: BeforeTool allows recall without unlocking; AfterTool with error doesn't unlock; clean AfterTool unlocks.
     gem_deny = hook.handle(
         {"hook_event_name": "BeforeTool", "session_id": "gm1", "tool_name": "write_file"}, repo, agent="gemini"
     )
-    assert gem_deny is not None and gem_deny["decision"] == "deny" and "trail recall" in str(gem_deny["reason"])
+    assert gem_deny is not None and gem_deny["decision"] == "deny"
     assert (
         hook.handle(
             {
@@ -448,20 +557,46 @@ def test_codex_cursor_gemini_and_antigravity_enforce_recall_until_run(repo: Path
         == {}
     )
     assert (
+        hook.handle({"hook_event_name": "BeforeTool", "session_id": "gm1", "tool_name": "write_file"}, repo, agent="gemini")[
+            "decision"
+        ]
+        == "deny"
+    )
+    hook.handle(
+        {
+            "hook_event_name": "AfterTool",
+            "session_id": "gm1",
+            "tool_name": "run_shell_command",
+            "tool_input": {"command": 'trail recall "db"'},
+            "tool_response": {"error": "exit 2", "llmContent": ""},
+        },
+        repo,
+        agent="gemini",
+    )
+    assert (
+        hook.handle({"hook_event_name": "BeforeTool", "session_id": "gm1", "tool_name": "write_file"}, repo, agent="gemini")[
+            "decision"
+        ]
+        == "deny"
+    )
+    hook.handle(
+        {
+            "hook_event_name": "AfterTool",
+            "session_id": "gm1",
+            "tool_name": "run_shell_command",
+            "tool_input": {"command": 'trail recall "db"'},
+            "tool_response": {"llmContent": ok_out},
+        },
+        repo,
+        agent="gemini",
+    )
+    assert (
         hook.handle({"hook_event_name": "BeforeTool", "session_id": "gm1", "tool_name": "write_file"}, repo, agent="gemini") == {}
     )
 
-    # Antigravity PreToolUse / PostToolUse / Stop
-    agy_deny = hook.handle(
-        {
-            "hookEventName": "PreToolUse",
-            "conversationId": "ag1",
-            "toolCall": {"name": "edit_file", "args": {}},
-        },
-        repo,
-        agent="antigravity",
-    )
-    assert agy_deny is not None and agy_deny["decision"] == "deny" and "trail recall" in str(agy_deny["reason"])
+    # Antigravity: PreToolUse allows recall without unlocking; PostToolUse with error doesn't unlock; clean PostToolUse unlocks.
+    agy_edit = {"hookEventName": "PreToolUse", "conversationId": "ag1", "toolCall": {"name": "edit_file", "args": {}}}
+    assert hook.handle(agy_edit, repo, agent="antigravity")["decision"] == "deny"
     assert (
         hook.handle(
             {
@@ -474,14 +609,288 @@ def test_codex_cursor_gemini_and_antigravity_enforce_recall_until_run(repo: Path
         )
         == {}
     )
+    assert hook.handle(agy_edit, repo, agent="antigravity")["decision"] == "deny"
+    hook.handle(
+        {
+            "hookEventName": "PostToolUse",
+            "conversationId": "ag1",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": 'trail recall "api"'}},
+            "error": "exit status 2",
+        },
+        repo,
+        agent="antigravity",
+    )
+    assert hook.handle(agy_edit, repo, agent="antigravity")["decision"] == "deny"
+    hook.handle(
+        {
+            "hookEventName": "PostToolUse",
+            "conversationId": "ag1",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": 'trail recall "api"'}},
+        },
+        repo,
+        agent="antigravity",
+    )
+    assert hook.handle(agy_edit, repo, agent="antigravity") == {}
+
+
+def test_recall_credits_only_the_repo_it_actually_read(tmp_path: Path) -> None:
+    """Regression (round 2 blocker 2): cross-repo recall, Claude transcript, Cursor multi-root, nested repo."""
+    repo_a = _make_trail_repo(tmp_path / "repo_a")
+    repo_b = _make_trail_repo(tmp_path / "repo_b")
+    ok_out = 'trail recall: nothing in 0 events matches "auth" (0 lessons searched)'
+
+    # 1. From repo A, `trail --root repo_b recall "auth"` credits repo B, NOT repo A.
+    hook.handle(
+        {
+            "hook_event_name": "PostToolUse",
+            "session_id": "s-cross",
+            "cwd": str(repo_a),
+            "tool_name": "Bash",
+            "tool_input": {"command": f'trail --root "{repo_b}" recall "auth"'},
+            "tool_response": {"stdout": ok_out, "exit_code": 0},
+        },
+        repo_a,
+        agent="claude",
+    )
+    assert remind.has_recalled(repo_b, "s-cross")
+    assert not remind.has_recalled(repo_a, "s-cross")
+    # Edit in repo A is still denied; edit targeting a file in repo B is allowed.
+    deny_a = hook.handle(
+        {
+            "hook_event_name": "PreToolUse",
+            "session_id": "s-cross",
+            "cwd": str(repo_a),
+            "tool_name": "Edit",
+            "tool_input": {"file_path": str(repo_a / "x.py")},
+        },
+        repo_a,
+        agent="claude",
+    )
+    assert deny_a is not None and deny_a["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert (
         hook.handle(
-            {"hookEventName": "PreToolUse", "conversationId": "ag1", "toolCall": {"name": "edit_file", "args": {}}},
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "s-cross",
+                "cwd": str(repo_a),
+                "tool_name": "Edit",
+                "tool_input": {"file_path": str(repo_b / "y.py")},
+            },
+            repo_a,
+            agent="claude",
+        )
+        is None
+    )
+
+    # 2. Claude transcript fallback: completed recall in repo A does NOT unlock an edit in repo B;
+    #    and a proposed-only (uncompleted) recall never unlocks repo A either.
+    proposed = tmp_path / "proposed.jsonl"
+    proposed.write_text(
+        json.dumps(
+            {
+                "cwd": str(repo_a),
+                "message": {
+                    "content": [{"type": "tool_use", "id": "tu1", "name": "Bash", "input": {"command": 'trail recall "auth"'}}]
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert (
+        hook.handle(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "s-prop",
+                "cwd": str(repo_a),
+                "transcript_path": str(proposed),
+                "tool_name": "Edit",
+            },
+            repo_a,
+            agent="claude",
+        )
+        is not None
+    )
+    done = tmp_path / "done.jsonl"
+    done.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "cwd": str(repo_a),
+                        "message": {
+                            "content": [
+                                {"type": "tool_use", "id": "tu1", "name": "Bash", "input": {"command": 'trail recall "auth"'}}
+                            ]
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "cwd": str(repo_a),
+                        "message": {
+                            "content": [{"type": "tool_result", "tool_use_id": "tu1", "is_error": False, "content": ok_out}]
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    # Edit in repo B must be DENIED even though transcript has completed recall in repo A!
+    deny_b = hook.handle(
+        {
+            "hook_event_name": "PreToolUse",
+            "session_id": "s-tr",
+            "cwd": str(repo_a),
+            "transcript_path": str(done),
+            "tool_name": "Edit",
+            "tool_input": {"file_path": str(repo_b / "b.py")},
+        },
+        repo_a,
+        agent="claude",
+    )
+    assert deny_b is not None and deny_b["hookSpecificOutput"]["permissionDecision"] == "deny"
+    # Edit in repo A IS unlocked by repo A's completed transcript recall!
+    assert (
+        hook.handle(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "s-tr",
+                "cwd": str(repo_a),
+                "transcript_path": str(done),
+                "tool_name": "Edit",
+                "tool_input": {"file_path": str(repo_a / "a.py")},
+            },
+            repo_a,
+            agent="claude",
+        )
+        is None
+    )
+
+    # 3. Cursor multi-root workspace: workspace_roots=[repo_a, repo_b] with cwd=repo_b credits repo B, not repo A!
+    cursor_payload = {
+        "hook_event_name": "afterShellExecution",
+        "conversation_id": "cu-multi",
+        "workspace_roots": [str(repo_a), str(repo_b)],
+        "cwd": str(repo_b),
+        "command": 'trail recall "ui"',
+        "output": ok_out,
+    }
+    assert hook._repo(cursor_payload) == repo_b
+    hook.handle(cursor_payload, hook._repo(cursor_payload), agent="cursor")
+    assert remind.has_recalled(repo_b, "cu-multi")
+    assert not remind.has_recalled(repo_a, "cu-multi")
+
+    # 4. Nested independent git repo without .trail.toml inside repo_a is never blocked.
+    nested = repo_a / "nested_plain"
+    nested.mkdir()
+    g(nested, "init", "-q", "-b", "main")
+    assert (
+        hook.handle(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "s-nested",
+                "cwd": str(nested),
+                "tool_name": "Edit",
+                "tool_input": {"file_path": str(nested / "f.py")},
+            },
+            nested,
+            agent="claude",
+        )
+        is None
+    )
+
+
+def test_unwritable_state_and_missing_session_id_fail_open_and_warn_once(repo: Path, state: Path) -> None:
+    """Regression (round 2 blocker 3): unwritable state dir (0500) and missing session id fail open and warn once."""
+    # Missing session id fails open with one-time notice.
+    first_no_sid = hook.handle({"hook_event_name": "PreToolUse", "tool_name": "Edit"}, repo, agent="claude")
+    assert (
+        first_no_sid is not None and "systemMessage" in first_no_sid and "no session id" in first_no_sid["systemMessage"].lower()
+    )
+    second_no_sid = hook.handle({"hook_event_name": "PreToolUse", "tool_name": "Edit"}, repo, agent="claude")
+    assert second_no_sid is None  # quiet on second call
+
+    # Unwritable state dir (chmod 0500): all adapters fail open instead of blocking forever, warning once.
+    state.mkdir(parents=True, exist_ok=True)
+    state.chmod(0o500)
+    try:
+        cl1 = hook.handle({"hook_event_name": "PreToolUse", "session_id": "ro1", "tool_name": "Edit"}, repo, agent="claude")
+        assert cl1 is not None and "systemMessage" in cl1 and "not writable" in cl1["systemMessage"].lower()
+        assert (
+            hook.handle({"hook_event_name": "PreToolUse", "session_id": "ro1", "tool_name": "Edit"}, repo, agent="claude") is None
+        )
+
+        cx1 = codex(repo, "PreToolUse", session_id="ro-cx", tool_name="apply_patch")
+        assert cx1 is not None and "systemMessage" in cx1 and "not writable" in cx1["systemMessage"].lower()
+        assert codex(repo, "PreToolUse", session_id="ro-cx", tool_name="apply_patch") is None
+
+        cu1 = cursor(repo, "preToolUse", conversation_id="ro-cu", tool_name="Write")
+        assert cu1 is not None and cu1["permission"] == "allow" and "not writable" in str(cu1.get("user_message", "")).lower()
+        assert cursor(repo, "preToolUse", conversation_id="ro-cu", tool_name="Write") == {"permission": "allow"}
+
+        gm1 = hook.handle(
+            {"hook_event_name": "BeforeTool", "session_id": "ro-gm", "tool_name": "write_file"}, repo, agent="gemini"
+        )
+        assert gm1 is not None and "decision" not in gm1 and "not writable" in str(gm1.get("systemMessage", "")).lower()
+        assert (
+            hook.handle({"hook_event_name": "BeforeTool", "session_id": "ro-gm", "tool_name": "write_file"}, repo, agent="gemini")
+            == {}
+        )
+
+        ag1 = hook.handle(
+            {"hookEventName": "PreToolUse", "conversationId": "ro-ag", "toolCall": {"name": "edit_file", "args": {}}},
             repo,
             agent="antigravity",
         )
-        == {}
+        assert ag1 is not None and ag1["decision"] == "allow" and "not writable" in str(ag1.get("reason", "")).lower()
+        assert (
+            hook.handle(
+                {"hookEventName": "PreToolUse", "conversationId": "ro-ag", "toolCall": {"name": "edit_file", "args": {}}},
+                repo,
+                agent="antigravity",
+            )
+            == {}
+        )
+    finally:
+        state.chmod(0o700)
+
+
+def test_cursor_permission_events_explicitly_allow_on_no_config_and_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression (round 2 blocker 5): Cursor preToolUse/beforeShellExecution return {"permission": "allow"} on no-config & error."""
+    plain = tmp_path / "plain_cursor"
+    plain.mkdir()
+    g(plain, "init", "-q")
+    assert hook.handle({"hook_event_name": "preToolUse", "tool_name": "Write"}, plain, agent="cursor") == {"permission": "allow"}
+    assert hook.handle({"hook_event_name": "beforeShellExecution", "command": "ls"}, plain, agent="cursor") == {
+        "permission": "allow"
+    }
+
+    # Simulate an exception inside hook.handle during `main("cursor")` on preToolUse -> must still emit {"permission": "allow"}.
+    monkeypatch.setattr(hook, "handle", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    env = {**os.environ, "PYTHONPATH": str(SRC)}
+    # Test directly via in-process main() with StringIO stdin
+    import io
+
+    payload = json.dumps({"hook_event_name": "preToolUse", "tool_name": "Write", "workspace_roots": [str(plain)]})
+    monkeypatch.setattr(sys, "stdin", io.StringIO(payload))
+    buf = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", buf)
+    assert hook.main("cursor") == 0
+    assert json.loads(buf.getvalue()) == {"permission": "allow"}
+    # Also verify CLI subprocess in a plain repo with no .trail.toml
+    r = subprocess.run(
+        [sys.executable, "-m", "agent_trail", "hook", "--agent", "cursor"],
+        input=payload,
+        env=env,
+        capture_output=True,
+        text=True,
     )
+    assert r.returncode == 0 and json.loads(r.stdout) == {"permission": "allow"}
 
 
 def test_gemini_and_antigravity_cli_hooks_always_print_json(repo: Path) -> None:
@@ -597,14 +1006,26 @@ def test_init_agent_gemini_handles_symlink_to_agents_md(repo: Path) -> None:
 
 
 def test_init_agent_gemini_ignores_code_fence_examples_and_detects_inline_imports(repo: Path) -> None:
-    """Regression (blocker 7): code-fenced examples must not block adding a real import; inline imports must not duplicate."""
+    """Regression (blocker 7 & round 2 follow-up 6): Markdown code blocks (fenced, 4-space indented, 4-backtick) handled accurately."""
     fenced = "# Notes\n\nExample:\n```markdown\n@./AGENTS.md\n```\nAnd inline `@./AGENTS.md`.\n"
     write(repo, "GEMINI.md", fenced)
     assert main(["--root", str(repo), "init", "--agent", "gemini"]) == 0
     text = (repo / "GEMINI.md").read_text()
     assert text.count(integrations.BEGIN) == 1 and "@./AGENTS.md" in text.split(integrations.BEGIN)[1]
 
-    # Now test an existing real inline import: must not duplicate.
+    # Indented 4-space code block must NOT count as a live import.
+    indented = "# Notes\n\nExample:\n\n    @./AGENTS.md\n"
+    write(repo, "GEMINI.md", indented)
+    assert main(["--root", str(repo), "init", "--agent", "gemini"]) == 0
+    assert (repo / "GEMINI.md").read_text().count(integrations.BEGIN) == 1
+
+    # A 4-backtick fence containing a 3-backtick snippet must NOT hide a real import that follows it.
+    four_ticks = "# Notes\n\n````markdown\n```\nexample\n```\n````\n\n@./AGENTS.md\n"
+    write(repo, "GEMINI.md", four_ticks)
+    assert main(["--root", str(repo), "init", "--agent", "gemini"]) == 0
+    assert (repo / "GEMINI.md").read_text() == four_ticks
+
+    # Existing real inline import must not duplicate.
     inline = "# Notes\n\nRead @./AGENTS.md and @./extra.md before starting.\n"
     write(repo, "GEMINI.md", inline)
     assert main(["--root", str(repo), "init", "--agent", "gemini"]) == 0

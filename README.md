@@ -79,10 +79,23 @@ files. The hooks only adapt each agent's input and output to that check.
 | Instruction-only (OpenCode, Kimi, z.ai / ZCode, …) | `agents` | `AGENTS.md` block (instruction-only) | none | instruction-only: mandatory `trail recall` at start, `trail remind` before finishing |
 
 All the hooks follow the same safety rules:
-- A hook always exits 0, and Cursor, Gemini CLI and Antigravity hooks always print JSON (`{}` when they have nothing to say).
-- In a repository with no `.trail.toml`, a hook does nothing.
-- Every git call has a timeout, and every hook invocation runs under an overall deadline (`hooks.timeout`, default 5 seconds, under every provider's hook timeout).
-- The SessionStart digest scans every source document for secrets and policy rules before injecting it, and drops any document that fails.
+- A hook always exits 0, and Cursor, Gemini CLI and Antigravity hooks always print JSON
+  (`{"permission": "allow"}` for Cursor permission hooks when allowing, `{}` otherwise).
+- In a repository with no `.trail.toml`, a hook does nothing (Cursor permission hooks emit
+  `{"permission": "allow"}`). Config discovery stops at each repository's `.git` boundary so
+  nested independent repositories never inherit a parent's `.trail.toml`.
+- Recall enforcement unlocks only after a completed, successful topical `trail recall "<words>"`
+  for the repository being edited. A successful topical search with zero matches counts (so new
+  areas and fresh trails unlock cleanly); overview-only `trail recall` / `trail recall ""`,
+  failed, or cancelled recalls do not. Before recall, shell commands follow a conservative
+  read-only allowlist (read-only git/gh/search/file inspection, `trail` read commands, and test
+  runners); unclassified commands are denied.
+- If the state directory cannot be written or no session id is provided, recall enforcement
+  fails open and emits a one-time notice instead of blocking edits forever.
+- Every git call has a timeout, and every hook invocation runs under an overall deadline
+  (`hooks.timeout`, default 5 seconds, under every provider's hook timeout).
+- The SessionStart digest scans every source document for secrets and policy rules before
+  injecting it, and drops any document that fails.
 - A hook fetches the main branch at most every 10 minutes per repository, and writes its
   fetch stamp *before* fetching, so a hung fetch delays one stop, not every one.
 - State is kept in `$AGENT_TRAIL_STATE_DIR`, the Claude Code plugin's data folder, or
@@ -128,13 +141,14 @@ The plugin adds:
   nothing to install).
 - **The hook** (`trail hook --agent claude`). On `PreToolUse`, when `hooks.require_recall` is
   enabled (the default), it denies file-changing tools (`Edit`, `Write`, `MultiEdit`,
-  `NotebookEdit`, and writing `Bash` commands) until the session has run `trail recall`
-  (read-only tools remain allowed). On `SessionStart`, it adds context telling the session to
-  run `trail recall` before changing anything, injects a secret-scanned bounded digest of the
-  trail's lessons on `startup` and `compact` (`hooks.digest_chars`, default 3000 chars; omitted
-  on `resume`), and lists any unwritten PRs (capped by `hooks.reminder_chars`). At `Stop`,
-  `PreCompact`, and `SessionEnd`, it finds `gh pr merge N` in the session's transcript and its
-  subagents' transcripts.
+  `NotebookEdit`) and shell commands outside the read-only allowlist until the session completes
+  a successful topical `trail recall "<words>"` for that repository (recorded on `PostToolUse`
+  and verified against completed transcript results). On `SessionStart`, it adds context telling
+  the session to run `trail recall` before changing anything, injects a secret-scanned bounded
+  digest of the trail's lessons on `startup` and `compact` (`hooks.digest_chars`, default 3000
+  chars; omitted on `resume`), and lists any unwritten PRs (capped by `hooks.reminder_chars`).
+  At `Stop`, `PreCompact`, and `SessionEnd`, it finds `gh pr merge N` in the session's
+  transcript and its subagents' transcripts.
 
 ### Codex
 

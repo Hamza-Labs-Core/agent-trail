@@ -194,34 +194,103 @@ def _same_file(a: Path, b: Path) -> bool:
         return False
 
 
-_CODE_REGION_RE = re.compile(
-    r"(?m)(?:^[ \t]*```[^\n]*\n[\s\S]*?(?:^[ \t]*```[ \t]*$|\Z)"
-    r"|^[ \t]*~~~[^\n]*\n[\s\S]*?(?:^[ \t]*~~~[ \t]*$|\Z)"
-    r"|(`+)[\s\S]*?\1)"
-)
+_FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+
+
+def _mask_inline_code(line: str) -> str:
+    """Replace CommonMark inline backtick code spans with spaces, matching exact run lengths."""
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        if line[i] != "`":
+            out.append(line[i])
+            i += 1
+            continue
+        run = 0
+        while i + run < n and line[i + run] == "`":
+            run += 1
+        j = i + run
+        found = -1
+        while j < n:
+            if line[j] == "`":
+                c = 0
+                while j + c < n and line[j + c] == "`":
+                    c += 1
+                if c == run:
+                    found = j + c
+                    break
+                j += c
+            else:
+                j += 1
+        if found >= 0:
+            out.append(" " * (found - i))
+            i = found
+        else:
+            out.append("`" * run)
+            i += run
+    return "".join(out)
+
+
+def _strip_markdown_code(text: str) -> str:
+    """Return text with fenced code blocks, 4-space/tab indented code blocks, and inline code spans removed."""
+    kept: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    prev_blank = True
+    in_indented = False
+    for raw in text.splitlines():
+        if fence_char:
+            close_m = re.match(rf"^[ ]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", raw)
+            if close_m:
+                fence_char = ""
+                fence_len = 0
+                prev_blank = False
+            continue
+        # Indented code block: starts after start-of-file or blank line with 4+ spaces or a tab.
+        if (prev_blank or in_indented) and (raw.startswith("    ") or raw.startswith("\t")):
+            in_indented = True
+            prev_blank = False
+            continue
+        if not raw.strip():
+            kept.append("")
+            prev_blank = True
+            in_indented = False
+            continue
+        in_indented = False
+        open_m = _FENCE_OPEN_RE.match(raw)
+        if open_m:
+            marker, info = open_m.group(1), open_m.group(2)
+            # CommonMark: backtick fence info strings cannot contain backticks.
+            if marker[0] == "~" or "`" not in info:
+                fence_char = marker[0]
+                fence_len = len(marker)
+                prev_blank = False
+                continue
+        kept.append(_mask_inline_code(raw))
+        prev_blank = False
+    return "\n".join(kept)
 
 
 def _has_gemini_import(text: str, target: str = "AGENTS.md") -> bool:
-    """True when `text` has a live Gemini `@`-import targeting `target` outside code regions."""
-    regions = [(m.start(), m.end()) for m in _CODE_REGION_RE.finditer(text)]
+    """True when `text` has a live Gemini `@`-import targeting `target` outside Markdown code."""
+    cleaned = _strip_markdown_code(text)
     i = 0
-    n = len(text)
+    n = len(cleaned)
     want = os.path.normpath(target)
     while i < n:
-        idx = text.find("@", i)
+        idx = cleaned.find("@", i)
         if idx < 0:
             break
-        if idx > 0 and text[idx - 1] not in " \t\n\r":
+        if idx > 0 and cleaned[idx - 1] not in " \t\n\r":
             i = idx + 1
             continue
         j = idx + 1
-        while j < n and text[j] not in " \t\n\r":
+        while j < n and cleaned[j] not in " \t\n\r":
             j += 1
-        raw_path = text[idx + 1 : j]
+        raw_path = cleaned[idx + 1 : j]
         i = j + 1
         if not raw_path or not (raw_path[0] in "./" or raw_path[0].isalpha()):
-            continue
-        if any(s <= idx < e for s, e in regions):
             continue
         if os.path.normpath(raw_path) == want:
             return True
@@ -245,6 +314,7 @@ def claude(cfg: Config) -> list[str]:
 
 CODEX_CMD = "trail hook --agent codex 2>/dev/null || true"
 CURSOR_CMD = "trail hook --agent cursor 2>/dev/null || echo '{}'"
+CURSOR_ALLOW_CMD = 'trail hook --agent cursor 2>/dev/null || echo \'{"permission": "allow"}\''
 GEMINI_CMD = "trail hook --agent gemini 2>/dev/null || echo '{}'"
 ANTIGRAVITY_CMD = "trail hook --agent antigravity 2>/dev/null || echo '{}'"
 
@@ -285,8 +355,10 @@ def cursor(cfg: Config) -> list[str]:
         "sessionStart": 30,
         "sessionEnd": 10,
     }
+    perm_events = {"preToolUse", "beforeShellExecution"}
     for event, timeout in timeouts.items():
-        hooks[event] = _add_hook(hooks.get(event, []), {"command": CURSOR_CMD, "timeout": timeout}, "trail hook --agent cursor")
+        cmd = CURSOR_ALLOW_CMD if event in perm_events else CURSOR_CMD
+        hooks[event] = _add_hook(hooks.get(event, []), {"command": cmd, "timeout": timeout}, "trail hook --agent cursor")
     _write_json(p, data)
     return [".cursor/rules/trail.mdc", ".cursor/hooks.json"]
 

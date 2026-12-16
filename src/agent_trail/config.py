@@ -130,10 +130,14 @@ _SCHEMA: dict[str, dict[str, type]] = {
 
 
 def find_root(start: Path | None = None) -> Path:
-    """The nearest folder at or above start holding a .trail.toml; else git's top level; else start."""
+    """The nearest folder at or above start holding a .trail.toml, stopping at a repository's
+    `.git` boundary so nested independent repos never inherit a parent's config; else git's
+    top level; else start."""
     start = (start or Path.cwd()).resolve()
     for d in [start, *start.parents]:
         if (d / CONFIG_NAME).is_file():
+            return d
+        if (d / ".git").exists():
             return d
     try:
         r = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=start, capture_output=True, text=True, timeout=10)

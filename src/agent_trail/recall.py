@@ -295,62 +295,59 @@ def _pack_digest(header: str, entries: list[str], limit: int) -> str:
     return "\n".join(lines)
 
 
-def _newest_event_paths(cfg: Config, max_events: int = MAX_DIGEST_EVENTS) -> list[Path]:
-    """Select at most `max_events` newest event files by filename without reading their contents."""
+_HEADER_DATE_RE = re.compile(r"^date:\s*['\"]?(\d{4}-\d{2}-\d{2})['\"]?\s*$", re.M)
+
+
+def _expired(deadline: float | None) -> bool:
+    return deadline is not None and time.monotonic() >= deadline
+
+
+def _peek_event_date(path: Path) -> str:
+    """Read only the front-matter header (first 512 bytes) to extract `date: YYYY-MM-DD`."""
+    try:
+        with path.open("rb") as f:
+            head = f.read(512).decode("utf-8", errors="ignore")
+    except OSError:
+        return ""
+    if not head.startswith("---\n"):
+        return ""
+    end = head.find("\n---", 4)
+    fm = head[4:end] if end >= 0 else head[4:]
+    m = _HEADER_DATE_RE.search(fm)
+    return m.group(1) if m else ""
+
+
+def _newest_event_paths(cfg: Config, max_events: int = MAX_DIGEST_EVENTS, *, deadline: float | None = None) -> list[Path] | None:
+    """Select at most `max_events` newest event files by front-matter date (then number/name).
+
+    Returns None if `deadline` expires while scanning.
+    """
     base = cfg.root / cfg.events
     if not base.is_dir() or max_events <= 0:
         return []
     file_re = cfg.file_re
-    prs: list[tuple[int, str, Path]] = []
-    days: list[tuple[str, str, Path]] = []
-    issues: list[tuple[int, str, Path]] = []
-    others: list[tuple[str, Path]] = []
+    candidates: list[tuple[str, int, str, Path]] = []
     for p in base.rglob("*.md"):
+        if _expired(deadline):
+            return None
         if p.name.lower() == "readme.md":
             continue
+        date = _peek_event_date(p)
+        if _expired(deadline):
+            return None
+        num = 0
         m = file_re.match(p.name)
         if m:
             if m.group("pr"):
-                prs.append((int(m.group("pr")), p.name, p))
-            elif m.group("day"):
-                days.append((m.group("day"), p.name, p))
+                num = int(m.group("pr"))
             elif m.group("issue"):
-                issues.append((int(m.group("issue")), p.name, p))
-            else:
-                others.append((p.name, p))
-        else:
-            others.append((p.name, p))
-    prs.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    days.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    issues.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    others.sort(key=lambda x: x[0], reverse=True)
-    buckets = [
-        [p for _, _, p in prs],
-        [p for _, _, p in days],
-        [p for _, _, p in issues],
-        [p for _, p in others],
-    ]
-    # Take the newest from each bucket (biasing toward PR events) up to max_events without
-    # letting a large PR backlog starve newer day/issue events.
-    out: list[Path] = []
-    seen: set[Path] = set()
-    quotas = [max(1, max_events * 2 // 3), max(1, max_events // 6), max(1, max_events // 6), max_events]
-    for bucket, quota in zip(buckets, quotas):
-        for p in bucket[:quota]:
-            if len(out) >= max_events:
-                return out
-            if p not in seen:
-                seen.add(p)
-                out.append(p)
-    # Fill any remaining capacity from buckets that still have items.
-    for bucket in buckets:
-        for p in bucket:
-            if len(out) >= max_events:
-                return out
-            if p not in seen:
-                seen.add(p)
-                out.append(p)
-    return out
+                num = int(m.group("issue"))
+            elif not date and m.group("day"):
+                raw = m.group("day")
+                date = f"{raw[:4]}-{raw[4:6]}-{raw[6:8]}"
+        candidates.append((date, num, p.stem, p))
+    candidates.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+    return [p for _, _, _, p in candidates[:max_events]]
 
 
 def digest(
@@ -363,13 +360,14 @@ def digest(
     """A short, bounded digest of the trail's lessons for SessionStart hooks.
 
     Uses the current snapshot's lesson items when a current snapshot exists (most-cited and
-    newest first); before the first snapshot, reads only the newest `max_events` events'
-    titles and first lines. Every source document is scanned with `core.scan_text`; any
-    document that fails secret or policy checks is left out of the digest.
-    Returns "" when disabled (`max_chars <= 0`) or when the trail has no clean lessons yet.
+    newest first); before the first snapshot, picks the newest `max_events` events by date
+    and uses their titles and first lines. Every source document is scanned with
+    `core.scan_text`; any document that fails secret or policy checks is left out of the
+    digest. Returns "" when disabled (`max_chars <= 0`), when the deadline expires, or when
+    the trail has no clean lessons yet.
     """
     limit = cfg.digest_chars if max_chars is None else max_chars
-    if limit <= 0 or (deadline is not None and time.monotonic() >= deadline):
+    if limit <= 0 or _expired(deadline):
         return ""
     cur = cfg.root / cfg.current
     if cur.is_file():
@@ -377,12 +375,18 @@ def digest(
         doc: core.Doc | None = None
         try:
             text = cur.read_text(encoding="utf-8")
+            if _expired(deadline):
+                return ""
             if not core.scan_text(cfg.current, text, cfg):
+                if _expired(deadline):
+                    return ""
                 doc = core.parse(cfg.current, text)
                 items = snapshot_items(cfg.current, text)
         except (OSError, UnicodeError, core.TrailError):
             items = []
             doc = None
+        if _expired(deadline):
+            return ""
         if items and doc is not None:
             idx_dates = _index_dates(doc.sections.get("Index", ""), cfg)
             ranked = sorted(
@@ -390,18 +394,22 @@ def digest(
                 key=lambda pair: _item_rank(pair[1], pair[0], idx_dates, cfg),
                 reverse=True,
             )
+            if _expired(deadline):
+                return ""
             entries = [f"- [{it.label()}] {it.text}" for _, it in ranked]
             return _pack_digest(f"Trail digest ({cfg.current}; newest & most-cited):", entries, limit)
-    paths = _newest_event_paths(cfg, max_events=max_events)
+    paths = _newest_event_paths(cfg, max_events=max_events, deadline=deadline)
     if not paths:
         return ""
     parsed: list[tuple[tuple[str, int, str], str]] = []
     for p in paths:
-        if deadline is not None and time.monotonic() >= deadline:
-            break
+        if _expired(deadline):
+            return ""
         rel = p.relative_to(cfg.root).as_posix()
         try:
             text = p.read_text(encoding="utf-8")
+            if _expired(deadline):
+                return ""
             if core.scan_text(rel, text, cfg):
                 continue
             doc = core.parse(rel, text)
@@ -416,7 +424,7 @@ def digest(
         first = _event_first_line(doc)
         line = f"- {stem}: {title} — {first}" if first and first != title else f"- {stem}: {title}"
         parsed.append(((date, num, stem), line))
-    if not parsed:
+    if not parsed or _expired(deadline):
         return ""
     parsed.sort(key=lambda pair: pair[0], reverse=True)
     entries = [line for _, line in parsed]

@@ -333,3 +333,41 @@ def test_digest_before_first_snapshot_reads_only_newest_n_events(
     assert len(reads) <= recall.MAX_DIGEST_EVENTS
     assert "0080-ev-80.md" in reads and "0001-ev-1.md" not in reads
     assert "Event 80" in out
+
+
+def test_digest_picks_newest_events_by_date_not_only_filename(repo: Path, cfg: Config) -> None:
+    """Regression (round 2 follow-up 7): a low PR number with the newest date must not be skipped."""
+    for i in range(10, 50):
+        ev = (
+            GOOD.replace("pr: 700", f"pr: {i}")
+            .replace("title: A change", f"title: Old event {i}")
+            .replace("date: 2026-11-06", "date: 2026-01-01")
+            .replace("Built the thing; the first guess (a race) was wrong, the cause was a stale cache.", f"Old {i}.")
+        )
+        write(repo, f"docs/trail/events/{i:04d}-old-{i}.md", ev)
+    newest_by_date = (
+        GOOD.replace("pr: 700", "pr: 2")
+        .replace("title: A change", "title: Late post-merge lesson")
+        .replace("date: 2026-11-06", "date: 2026-12-15")
+        .replace("Built the thing; the first guess (a race) was wrong, the cause was a stale cache.", "Newest by date.")
+    )
+    write(repo, "docs/trail/events/0002-late.md", newest_by_date)
+    out = recall.digest(cfg)
+    assert "0002-late: Late post-merge lesson — Newest by date." in out
+    assert out.index("0002-late") < out.index("Old event")
+
+
+def test_digest_drops_output_when_slow_read_exceeds_deadline(repo: Path, cfg: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression (round 2 follow-up 7): if a read finishes after the deadline, digest returns empty."""
+    write(repo, "docs/trail/events/0700-slow.md", GOOD)
+    now = [100.0]
+    monkeypatch.setattr(recall.time, "monotonic", lambda: now[0])
+    real_read_text = Path.read_text
+
+    def slow_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        if self.name == "0700-slow.md":
+            now[0] += 1.25  # simulates a 1.25 s read past a 1.0 s deadline
+        return real_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_text", slow_read_text)
+    assert recall.digest(cfg, deadline=101.0) == ""

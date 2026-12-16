@@ -132,18 +132,20 @@ instead.
 
 ## 3. When the hook speaks
 
-The plugin's hook runs at PreToolUse, Stop, PreCompact, SessionStart and SessionEnd in a
-repository with a `.trail.toml`. On PreToolUse (when `hooks.require_recall` is true, the
-default), it blocks file-changing tools (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`, and
-writing `Bash` commands) until this session has run `trail recall` — run `trail recall` first
-to unlock edits. On SessionStart, it reminds you to run `trail recall` before changing
-anything, injects a short secret-scanned digest of the newest and most-cited lessons on
-`startup` and `compact` (`hooks.digest_chars`, default 3000 characters; `0` turns it off;
-omitted on `resume`), and lists any unwritten PRs (capped by `hooks.reminder_chars`). It also
-lists pull requests this session merged (`gh pr merge N` in the transcript, merged on the main
-branch) that have no event on any branch or worktree. When it blocks a Stop or reminds you
-after a compact, write those events now. At startup it may list PRs that earlier sessions left
-without one: write them if you have the context.
+The plugin's hook runs at PreToolUse, PostToolUse, Stop, PreCompact, SessionStart and SessionEnd
+in a repository with a `.trail.toml`. On PreToolUse (when `hooks.require_recall` is true, the
+default), it blocks file-changing tools (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`) and
+unclassified shell commands until this session completes a successful topical
+`trail recall "<words>"` for the repository being edited (a successful search with zero matches
+counts; overview-only `trail recall` / `trail recall ""` and failed recalls do not). On
+SessionStart, it reminds you to run `trail recall` before changing anything, injects a short
+secret-scanned digest of the newest and most-cited lessons on `startup` and `compact`
+(`hooks.digest_chars`, default 3000 characters; `0` turns it off; omitted on `resume`), and
+lists any unwritten PRs (capped by `hooks.reminder_chars`). It also lists pull requests this
+session merged (`gh pr merge N` in the transcript, merged on the main branch) that have no event
+on any branch or worktree. When it blocks a Stop or reminds you after a compact, write those
+events now. At startup it may list PRs that earlier sessions left without one: write them if you
+have the context.
 
 ## 4. After a v* tag: build the snapshot
 

@@ -63,7 +63,7 @@ def repo_key(repo: Path, deadline: float | None = None) -> str:
 
 
 def _key(*parts: str) -> str:
-    return hashlib.sha1("\x00".join(parts).encode()).hexdigest()[:16]
+    return hashlib.sha256("\x00".join(parts).encode()).hexdigest()[:16]
 
 
 def merge_numbers(command: str) -> set[int]:
@@ -185,13 +185,34 @@ def _recall_file(repo: Path, session: str, deadline: float | None = None) -> Pat
     return STATE_DIR / "recalled" / f"{_key(repo_key(repo, deadline=deadline), session)}.flag"
 
 
-def record_recall(repo: Path, session: str, deadline: float | None = None) -> None:
-    """Remember that this session has run `trail recall` in this repository."""
+def can_store_recall(repo: Path, session: str, deadline: float | None = None) -> bool:
+    """True when recall state for this session can be persisted in STATE_DIR."""
     if not session:
-        return
+        return False
     p = _recall_file(repo, session, deadline=deadline)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(time.strftime("%Y-%m-%dT%H:%M:%S") + "\n", encoding="utf-8")
+    if p.is_file():
+        return True
+    probe = p.parent / f".probe-{os.getpid()}-{_key(session)}"
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        probe.write_text("", encoding="utf-8")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def record_recall(repo: Path, session: str, deadline: float | None = None) -> bool:
+    """Remember that this session has run `trail recall` in this repository. Returns True if stored."""
+    if not session:
+        return False
+    p = _recall_file(repo, session, deadline=deadline)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(time.strftime("%Y-%m-%dT%H:%M:%S") + "\n", encoding="utf-8")
+        return True
+    except OSError:
+        return False
 
 
 def has_recalled(repo: Path, session: str, deadline: float | None = None) -> bool:
