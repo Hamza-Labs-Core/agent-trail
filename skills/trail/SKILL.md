@@ -46,7 +46,9 @@ trail init                       # .trail.toml, the events and snapshots folders
 trail init --agent claude        # .claude/settings.json: this plugin for everyone in the repo
 trail init --agent codex         # AGENTS.md block and .codex/hooks.json
 trail init --agent cursor        # .cursor/rules/trail.mdc and .cursor/hooks.json
-trail init --agent agents        # AGENTS.md block, for any other agent
+trail init --agent gemini        # AGENTS.md, GEMINI.md (@./AGENTS.md) and .gemini/settings.json
+trail init --agent antigravity   # AGENTS.md block and .agents/hooks.json
+trail init --agent agents        # AGENTS.md block (instruction-only: OpenCode, Kimi, z.ai, …)
 ```
 
 For a pull-request check in CI, add the `Hamza-Labs-Core/agent-trail@v0` Action, with
@@ -130,16 +132,29 @@ instead.
 
 ## 3. When the hook speaks
 
-The plugin's hook runs at Stop, PreCompact, SessionStart and SessionEnd in a repository with a
-`.trail.toml`. It lists pull requests this session merged (`gh pr merge N` in the transcript,
-merged on the main branch) that have no event on any branch or worktree. When it blocks a Stop
-or reminds you after a compact, write those events now. At startup it may list PRs that
-earlier sessions left without one: write them if you have the context.
+The plugin's hook runs at PreToolUse, PostToolUse, Stop, PreCompact, SessionStart and SessionEnd
+in a repository with a `.trail.toml`. On PreToolUse (when `hooks.require_recall` is true, the
+default), it acts as a guard against forgetting to read the trail (not a security boundary
+against evasion): it blocks file-changing tools (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`)
+and unclassified `Bash`/`PowerShell` commands until this session completes a plain, single,
+successful topical `trail recall "<words>"` (optionally with leading `cd <path> &&`, `--root <path>`,
+and trailing `2>&1` or `| head`) for the repository being edited (a successful
+search with zero matches counts; overview-only `trail recall` / `trail recall ""`, failed,
+and cancelled recalls do not; test runners remain allowed and may write build output/caches). On
+SessionStart, it reminds you to run `trail recall` before changing anything, injects a short
+secret-scanned digest of the newest and most-cited lessons on `startup` and `compact`
+(`hooks.digest_chars`, default 3000 characters; `0` turns it off; omitted on `resume`), and
+lists any unwritten PRs (capped by `hooks.reminder_chars`). It also lists pull requests this
+session merged (`gh pr merge N` in the transcript, merged on the main branch) that have no event
+on any branch or worktree. When it blocks a Stop or reminds you after a compact, write those
+events now. At startup it may list PRs that earlier sessions left without one: write them if you
+have the context.
 
 ## 4. After a v* tag: build the snapshot
 
 `/trail:snapshot` builds every missing one. `trail unsnapshotted` lists the tags that have no
-snapshot. For each tag, oldest first:
+snapshot (set `snapshots.after_tag` in `.trail.toml` when starting a trail in a repo with older
+release tags so they aren't demanded). For each tag, oldest first:
 
 ```bash
 trail skeleton --tag vX.Y.Z > docs/trail/snapshots/vX.Y.Z.md

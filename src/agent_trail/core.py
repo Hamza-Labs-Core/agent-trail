@@ -109,13 +109,23 @@ def _value(raw: str) -> object:
     return raw
 
 
-def parse(path: str, text: str) -> Doc:
-    """Front matter (`key: value` lines between `---` fences) and `## ` sections."""
+def parse_front_matter(path: str, text: str) -> tuple[dict[str, object], str]:
+    """Parse YAML-subset front matter (`key: value` lines between `---` fences) and return (meta, body).
+
+    Normalizes CRLF/CR line endings before parsing.
+    """
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     if not text.startswith("---\n"):
         raise TrailError(f"{path}: no front matter (the file must start with a --- line)")
     end = text.find("\n---\n", 4)
     if end < 0:
-        raise TrailError(f"{path}: the front matter has no closing --- line")
+        if text.endswith("\n---"):
+            end = len(text) - 4
+            body = ""
+        else:
+            raise TrailError(f"{path}: the front matter has no closing --- line")
+    else:
+        body = text[end + 5 :]
     meta: dict[str, object] = {}
     for n, line in enumerate(text[4:end].splitlines(), start=2):
         if not line.strip() or line.lstrip().startswith("#"):
@@ -126,7 +136,12 @@ def parse(path: str, text: str) -> Doc:
         if key.strip() in meta:
             raise TrailError(f"{path}:{n}: {key.strip()} appears twice")
         meta[key.strip()] = _value(raw)
-    body = text[end + 5 :]
+    return meta, body
+
+
+def parse(path: str, text: str) -> Doc:
+    """Front matter (`key: value` lines between `---` fences) and `## ` sections."""
+    meta, body = parse_front_matter(path, text)
     sections: dict[str, str] = {}
     order: list[str] = []
     current: str | None = None
@@ -778,11 +793,18 @@ def tags(cfg: Config = DEFAULT) -> list[str]:
 
 
 def tags_without_snapshot(cfg: Config = DEFAULT) -> list[str]:
-    """Tags newer than the oldest snapshot with no snapshot, oldest first. Before the first
-    snapshot, only the newest tag: the trail starts there, not at every old release."""
+    """Tags that still need a snapshot, oldest first.
+
+    When `snapshots.after_tag` is set, every tag newer than it needs a snapshot (the oldest
+    existing snapshot does not move this floor, so a skipped release is never hidden).
+    Otherwise, once a snapshot exists, tags newer than the oldest snapshot are listed; before
+    the first snapshot, only the newest tag."""
     snaps, _ = snapshots_at(cfg)
     have = {Path(p).stem for p in snaps}
     all_tags = tags(cfg)
+    if cfg.after_tag:
+        floor = _version(cfg.after_tag, cfg)
+        return [t for t in all_tags if _version(t, cfg) > floor and t not in have]
     if not have:
         return all_tags[-1:]
     oldest = min(_version(t, cfg) for t in have)

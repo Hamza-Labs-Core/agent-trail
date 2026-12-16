@@ -69,22 +69,46 @@ counts as covered when an event for it exists anywhere git can see: any local or
 remote-tracking branch, any past version (including its `prs:` list), or any worktree's
 files. The hooks only adapt each agent's input and output to that check.
 
-| Agent | `--agent` | Instructions | Hooks | Reminds at |
+| Agent | `--agent` | Instructions | Hooks | Enforces / Reminds at |
 | --- | --- | --- | --- | --- |
-| Claude Code | `claude` | the plugin's `trail` skill and `/trail:*` commands | the plugin's `hooks/hooks.json` | Stop (blocks once), PreCompact, SessionStart, SessionEnd |
-| Codex | `codex` | `AGENTS.md` block | `.codex/hooks.json` | Stop (blocks once), SessionStart, SessionEnd |
-| Cursor | `cursor` | `.cursor/rules/trail.mdc` (always applied) | `.cursor/hooks.json` | stop (one follow-up), sessionStart, sessionEnd |
-| Anything else | `agents` | `AGENTS.md` block | none | `trail remind`, when the instructions say to run it |
+| Claude Code | `claude` | the plugin's `trail` skill and `/trail:*` commands | the plugin's `hooks/hooks.json` | PreToolUse (blocks edits until `trail recall`), SessionStart (rule + digest on startup/compact + unwritten), Stop (blocks once), PreCompact, SessionEnd |
+| Codex | `codex` | `AGENTS.md` block | `.codex/hooks.json` | PreToolUse (blocks edits until `trail recall`), PostToolUse, SessionStart, Stop (blocks once), SessionEnd |
+| Cursor | `cursor` | `.cursor/rules/trail.mdc` (always applied) | `.cursor/hooks.json` | preToolUse & beforeShellExecution (blocks edits until `trail recall`), sessionStart (async), stop (one follow-up), sessionEnd |
+| Gemini CLI | `gemini` | `AGENTS.md` block + `GEMINI.md` (`@./AGENTS.md`) | `.gemini/settings.json` | BeforeTool (blocks edits until `trail recall`), AfterTool, SessionStart, SessionEnd |
+| Antigravity (`agy`) | `antigravity` | `AGENTS.md` block | `.agents/hooks.json` | PreToolUse (blocks edits until `trail recall`), PostToolUse, SessionStart (`injectSteps`), Stop |
+| Instruction-only (OpenCode, Kimi, z.ai / ZCode, …) | `agents` | `AGENTS.md` block (instruction-only) | none | instruction-only: mandatory `trail recall` at start, `trail remind` before finishing |
 
 All the hooks follow the same safety rules:
-- A hook always exits 0, and Cursor's hook always prints JSON (`{}` when it has nothing to say).
-- In a repository with no `.trail.toml`, a hook does nothing.
-- Every git call has a timeout.
+- A hook always exits 0, and Cursor, Gemini CLI and Antigravity hooks always print JSON
+  (`{"permission": "allow"}` for Cursor permission hooks when allowing, `{}` otherwise).
+- In a repository with no `.trail.toml`, a hook does nothing (Cursor permission hooks emit
+  `{"permission": "allow"}`). Config discovery stops at each repository's `.git` boundary so
+  nested independent repositories never inherit a parent's `.trail.toml`.
+- Recall enforcement is a **guard against honest mistakes** (forgetting to check the lessons),
+  not a security boundary against an agent trying to evade it. It unlocks only after a plain,
+  single `trail recall "<words>"` (optionally with leading `cd <path> &&`, `--root <path>`,
+  and trailing `2>&1` or `| head`) completes successfully for the repository being edited (with
+  explicit `--root` resolved literally, matching the CLI, so a directory without `.trail.toml`
+  never unlocks a parent repo). A successful topical search with zero matches counts (so new
+  areas and fresh trails unlock cleanly); overview-only `trail recall` / `trail recall ""`,
+  failed, or cancelled recalls do not. Before recall, only simple read-only commands (no
+  control flow, except `2>&1` and `| head` / `| tail` / `| grep`), `trail` read commands, and
+  test runners (`pytest`, `cargo test`, `npm test`, etc.) are allowed; note that test runners
+  may write build output and caches. Unclassified commands are denied until recall completes.
+- If the state directory cannot be written or no session id is provided, recall enforcement
+  fails open and emits a one-time notice instead of blocking edits forever. Because Cursor's
+  `preToolUse` and `beforeShellExecution` allow responses ignore `user_message`, Cursor emits
+  the fail-open notice through `sessionStart` `additional_context` instead and never consumes
+  the notice on allow responses.
+- Every git call has a timeout, and every hook invocation runs under an overall deadline
+  (`hooks.timeout`, default 5 seconds, under every provider's hook timeout).
+- The SessionStart digest scans every source document for secrets and policy rules before
+  injecting it, and drops any document that fails.
 - A hook fetches the main branch at most every 10 minutes per repository, and writes its
   fetch stamp *before* fetching, so a hung fetch delays one stop, not every one.
 - State is kept in `$AGENT_TRAIL_STATE_DIR`, the Claude Code plugin's data folder, or
-  `~/.local/state/agent-trail`. It holds per-session merges and the SessionEnd log, both keyed
-  by repository.
+  `~/.local/state/agent-trail`. It holds per-session recall flags, per-session merges and the
+  SessionEnd log, all keyed by repository.
 
 ### Claude Code
 
@@ -123,7 +147,15 @@ The plugin adds:
   starts several in parallel on a large trail, so no single context has to hold it.
 - **`trail`** on the Bash tool's PATH (the plugin's `bin/`, run with the machine's `python3`;
   nothing to install).
-- **The hook** (`trail hook --agent claude`). It finds `gh pr merge N` in the session's
+- **The hook** (`trail hook --agent claude`). On `PreToolUse`, when `hooks.require_recall` is
+  enabled (the default), it denies file-changing tools (`Edit`, `Write`, `MultiEdit`,
+  `NotebookEdit`) and shell commands outside the read-only allowlist until the session completes
+  a successful topical `trail recall "<words>"` for that repository (recorded on `PostToolUse`
+  and verified against completed transcript results). On `SessionStart`, it adds context telling
+  the session to run `trail recall` before changing anything, injects a secret-scanned bounded
+  digest of the trail's lessons on `startup` and `compact` (`hooks.digest_chars`, default 3000
+  chars; omitted on `resume`), and lists any unwritten PRs (capped by `hooks.reminder_chars`).
+  At `Stop`, `PreCompact`, and `SessionEnd`, it finds `gh pr merge N` in the session's
   transcript and its subagents' transcripts.
 
 ### Codex
@@ -132,16 +164,22 @@ The plugin adds:
 
 - **An `AGENTS.md` block.** Codex reads `AGENTS.md` from the repository root down to the
   working folder.
-- **`.codex/hooks.json`**, which runs `trail hook --agent codex` at four points:
-  - **PostToolUse:** it records `gh pr merge N` from `tool_input.command`. Codex documents its
-    transcript format as unstable for hooks, so the hook doesn't parse the transcript.
+- **`.codex/hooks.json`**, which runs `trail hook --agent codex` at five points:
+  - **PreToolUse:** when `hooks.require_recall` is enabled (default), blocks file-changing
+    tools (`apply_patch`, `Edit`, `Write`, and writing shell commands) until this session has
+    run `trail recall`. Read-only tools and clean `trail recall` commands are allowed.
+  - **PostToolUse:** it records `gh pr merge N` and `trail recall` from `tool_input.command`.
+    Codex documents its transcript format as unstable for hooks, so the hook doesn't parse the
+    transcript.
   - **Stop:** if a merged PR has no event, it returns `decision: block` with a reason. Codex
     continues with that reason as its next prompt. It does this once, guarded by
     `stop_hook_active`.
-  - **SessionStart:** at startup, it lists what earlier sessions left unwritten; on a resume or
-    after a compact, it reminds the session.
+  - **SessionStart:** on startup and compact, it tells the session to run `trail recall`,
+    injects a bounded digest of the trail's lessons (`hooks.digest_chars`), and lists unwritten
+    PRs (capped by `hooks.reminder_chars`); on resume, it omits the digest and sends only the
+    short rule and any unwritten reminder.
   - **SessionEnd:** it logs what's still unwritten. Codex caps SessionEnd at 3 seconds, so
-    this one doesn't fetch.
+    this one doesn't fetch and caps its internal deadline to 2 seconds.
 
 Codex runs project hooks only once the project's `.codex/` layer is trusted and the hooks are
 approved in `/hooks`. The hooks need `trail` on the PATH (`uv tool install …`, above); without
@@ -151,22 +189,54 @@ it they do nothing.
 
 `trail init --agent cursor` writes:
 - **`.cursor/rules/trail.mdc`**, the instructions as an `alwaysApply` project rule.
-- **`.cursor/hooks.json`** (`version: 1`), which runs `trail hook --agent cursor` at four
+- **`.cursor/hooks.json`** (`version: 1`), which runs `trail hook --agent cursor` at six
   points:
-  - **afterShellExecution:** it records `gh pr merge N` from `command`.
+  - **preToolUse & beforeShellExecution:** when `hooks.require_recall` is enabled (default),
+    denies file-changing tools (`Write`, `Edit`, `StrReplace`, `Delete`, and writing shell
+    commands) until this session has run `trail recall`.
+  - **afterShellExecution:** it records `gh pr merge N` and `trail recall` from `command`.
   - **stop:** if a merged PR has no event, it returns a `followup_message`, which Cursor sends
     as the next prompt. It does this once, and only while `loop_count` is 0.
-  - **sessionStart:** it returns `additional_context` listing what earlier sessions left
-    unwritten.
+  - **sessionStart:** it returns `additional_context` telling the session to run `trail recall`
+    before changing anything, with a bounded digest of the trail's lessons (`hooks.digest_chars`),
+    what earlier sessions left unwritten, and any fail-open notice (e.g. unwritable state dir or
+    missing conversation id, since Cursor's `preToolUse`/`beforeShellExecution` allow responses
+    ignore `user_message`). Note: Cursor's `sessionStart` hook is **asynchronous** (its
+    `additional_context` can race the first turn), so `preToolUse` / `beforeShellExecution` and
+    `.cursor/rules/trail.mdc` provide deterministic enforcement before any edit.
   - **sessionEnd:** it logs what's still unwritten.
 
 The hooks need `trail` on the PATH. Cursor also reads `AGENTS.md`, so `--agent agents` works
 there too.
 
-### Any other agent
+### Gemini CLI
 
-`trail init --agent agents` writes the trail block into `AGENTS.md`, which many agents read.
-The block covers:
+`trail init --agent gemini` writes three things:
+- **`AGENTS.md` block**, the single source of truth for the trail instructions.
+- **`GEMINI.md`** importing `@./AGENTS.md` (skipped if `GEMINI.md` is the same file/symlink as
+  `AGENTS.md` or already imports it outside code blocks).
+- **`.gemini/settings.json`** hooks running `trail hook --agent gemini` at `SessionStart`
+  (`additionalContext` with rule + digest on startup/clear, rule only on resume), `BeforeTool`
+  (blocks `write_file`, `replace`, and writing `run_shell_command` until `trail recall`),
+  `AfterTool`, and `SessionEnd`.
+
+### Antigravity (`agy`)
+
+`trail init --agent antigravity` writes:
+- **`AGENTS.md` block** (Antigravity natively reads `AGENTS.md`).
+- **`.agents/hooks.json`** (`agent-trail` entry) running `trail hook --agent antigravity` at
+  `SessionStart` (returns `injectSteps` with the recall rule, bounded digest, and unwritten
+  reminder), `PreToolUse` (blocks file-changing tools and writing `run_command` until
+  `trail recall`), `PostToolUse`, and `Stop` (returns `decision: "continue"` once when a merged
+  PR has no event).
+
+### Instruction-only agents (OpenCode, Kimi, z.ai / ZCode, …)
+
+OpenCode, Kimi Code, and z.ai (ZCode) do not have project hook adapters here and are
+**instruction-only**: enforcement relies on the instruction file rather than a pre-tool gate.
+`trail init --agent agents` writes the trail block into `AGENTS.md` (which OpenCode, Kimi Code,
+z.ai / ZCode, Codex, Cursor, and Antigravity all read directly). The block opens with a
+mandatory rule to run `trail recall` before changing anything, and covers:
 - `trail recall` at the start, and whenever the work moves into a new area;
 - writing an event for each merged pull request;
 - running `trail check` before pushing and `trail remind` before finishing;
@@ -356,7 +426,9 @@ agent finds the rest.
 the Action and the CLI only check. Any agent can build a snapshot with the same steps:
 
 1. Run `trail unsnapshotted`. It lists the tags with no snapshot, oldest first. Before the
-   first snapshot exists, it lists only the newest tag.
+   first snapshot exists, it lists only the newest tag — or set `snapshots.after_tag` in
+   `.trail.toml` (e.g. `after_tag = "v0.1.65"`) when adopting the trail in a repository with
+   older release tags, so snapshots start after that tag.
 2. For each tag, run `trail skeleton --tag <tag> > docs/trail/snapshots/<tag>.md`.
 3. Fold the new events into the four sections, with their citations.
 4. If `trail size` says the lessons are over the budget, compress them (see
@@ -386,7 +458,7 @@ keep that list equal to `trail_only.paths`. Maktaba's CI tests check this.
 
 | Command | |
 | --- | --- |
-| `trail init [--force] [--agent A …]` | Write a commented `.trail.toml` and create the events and snapshots folders. Add an agent's files with `--agent claude\|codex\|cursor\|agents`. |
+| `trail init [--force] [--agent A …]` | Write a commented `.trail.toml` and create the events and snapshots folders. Add an agent's files with `--agent claude\|codex\|cursor\|gemini\|antigravity\|agents`. |
 | `trail check [--no-git]` | Validate every event and snapshot: front matter, sections, names, citations, the computed tables, no secrets. Exits 1 when it finds problems. CI runs this. |
 | `trail remind [--pr N …] [--days D] [--no-tags] [--no-fetch] [--json] [--strict]` | What's missing now: the given merged PRs (or those merged in the last D days, default 14) with no event on any branch, and the tags with no snapshot. |
 | `trail missing [--ref R] [--pr N]` | The merged PRs up to R with no event at R (the snapshot's `Missing events`). With `--pr`, exits 1 when N is one of them. |
@@ -398,7 +470,7 @@ keep that list equal to `trail_only.paths`. Maktaba's CI tests check this.
 | `trail section FILE NAME [--set PART]` | Print one section of a snapshot, or replace its body with PART's text (`-` for stdin). |
 | `trail dupes [FILE] [--threshold T]` | Groups of a snapshot's items that share at least T (default 0.2) of their words. |
 | `trail is-trail-only RANGE` | Exit 0 when `A..B`, or a single commit (compared with its first parent), changes only trail paths. Exit 1 when it changes anything else. |
-| `trail hook --agent claude\|codex\|cursor` | An agent's session hook. It reads the hook's JSON on stdin and always exits 0. |
+| `trail hook --agent claude\|codex\|cursor\|gemini\|antigravity` | An agent's session and tool hook. It reads the hook's JSON on stdin and always exits 0. |
 
 The repository root is the nearest folder at or above the current one that holds a
 `.trail.toml`, then git's top level. `--root DIR` overrides both. Exit code 2 means the command
@@ -428,7 +500,14 @@ missing_after = 0    # pull requests up to this number are never listed as Missi
 
 [snapshots]
 tag_prefix = "v"     # a snapshot per <prefix>X.Y.Z tag
+after_tag = ""       # tags up to this one (e.g. "v0.1.65") never need a snapshot
 budget = 40000       # characters in the newest snapshot's four lesson sections; 0: no limit
+
+[hooks]
+digest_chars = 3000    # characters of recent & most-cited lessons injected at SessionStart; 0: off
+reminder_chars = 1000  # max characters for the SessionStart missing-event reminder; 0: off
+require_recall = true  # block file-changing tools until the session has run `trail recall`
+timeout = 5            # overall hook time budget in seconds
 
 [checks]
 default_secrets = true   # refuse tokens, keys, passwords and URLs with passwords

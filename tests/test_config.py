@@ -17,6 +17,8 @@ def test_no_file_gives_the_defaults(tmp_path: Path) -> None:
     assert not cfg.found
     assert (cfg.events, cfg.snapshots, cfg.current) == ("docs/trail/events", "docs/trail/snapshots", "docs/trail/current.md")
     assert cfg.main_ref == "origin/main" and cfg.missing_after == 0 and not cfg.owner_quotes
+    assert cfg.after_tag == "" and cfg.digest_chars == 3000 and cfg.reminder_chars == 1000
+    assert cfg.require_recall is True and cfg.timeout == 5
     assert cfg.trail_only_paths == ("docs/trail/events/**", "docs/trail/snapshots/**", "docs/trail/current.md")
 
 
@@ -39,6 +41,13 @@ def test_the_template_parses_to_the_defaults(tmp_path: Path) -> None:
         ("[events]\npr_digits = 0\n", "1 to 9"),
         ("[paths]\nevents = '../x'\n", "inside the repository"),
         ("[paths]\nevents = '/abs'\n", "inside the repository"),
+        ("[snapshots]\nafter_tag = '0.1.65'\n", "snapshots.after_tag must be vX.Y.Z"),
+        ("[snapshots]\ntag_prefix = 'rel-'\nafter_tag = 'v0.1.65'\n", "snapshots.after_tag must be rel-X.Y.Z"),
+        ("[hooks]\ndigest_chars = -1\n", "hooks.digest_chars must be 0 (off) or more"),
+        ("[hooks]\ndigest_chars = true\n", "hooks.digest_chars must be a int"),
+        ("[hooks]\nreminder_chars = -1\n", "hooks.reminder_chars must be 0 (off) or more"),
+        ("[hooks]\nrequire_recall = 'yes'\n", "hooks.require_recall must be a bool"),
+        ("[hooks]\ntimeout = 0\n", "hooks.timeout must be 1 or more"),
         ("[paths\n", ".trail.toml"),
     ],
 )
@@ -70,6 +79,17 @@ pr_digits = 5
 issue_prefix = "iss"
 day_prefix = "day"
 missing_after = 1_000
+
+[snapshots]
+tag_prefix = "rel-"
+after_tag = "rel-0.1.65"
+budget = 25000
+
+[hooks]
+digest_chars = 1500
+reminder_chars = 600
+require_recall = false
+timeout = 4
 
 [checks]
 default_secrets = false
@@ -107,6 +127,8 @@ def test_the_fallback_reader_is_used_without_tomllib(tmp_path: Path, monkeypatch
     monkeypatch.setattr(_toml, "_tomllib", None)
     cfg = config.parse(SAMPLE, tmp_path)
     assert cfg.pr_digits == 5 and cfg.main_ref == "upstream/trunk"
+    assert cfg.after_tag == "rel-0.1.65" and cfg.digest_chars == 1500
+    assert cfg.reminder_chars == 600 and cfg.require_recall is False and cfg.timeout == 4
 
 
 def test_custom_naming_reaches_the_checker(tmp_path: Path) -> None:
@@ -167,6 +189,17 @@ def test_find_root_walks_up_to_the_config(tmp_path: Path) -> None:
     deep = tmp_path / "a" / "b"
     deep.mkdir(parents=True)
     assert config.find_root(deep) == tmp_path.resolve()
+
+
+def test_find_root_stops_at_nested_independent_git_repo_boundary(repo: Path) -> None:
+    """Regression (round 2 blocker 2): a nested git repo without .trail.toml must not inherit its parent's config."""
+    nested = repo / "nested"
+    nested.mkdir()
+    g(nested, "init", "-q", "-b", "main")
+    sub = nested / "src" / "pkg"
+    sub.mkdir(parents=True)
+    assert config.find_root(sub) == nested.resolve()
+    assert not config.load(config.find_root(sub)).found
 
 
 def test_custom_paths_and_trail_only_reach_missing_and_check(repo: Path) -> None:

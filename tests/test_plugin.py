@@ -40,13 +40,13 @@ def test_the_python_package_version_matches() -> None:
     assert f'version = "{__version__}"' in text
 
 
-def test_the_hooks_file_wires_the_four_events_to_a_script_that_exists() -> None:
+def test_the_hooks_file_wires_the_six_events_to_a_script_that_exists() -> None:
     hooks = load("hooks/hooks.json")["hooks"]
-    assert set(hooks) == {"Stop", "PreCompact", "SessionStart", "SessionEnd"}
+    assert set(hooks) == {"PreToolUse", "PostToolUse", "Stop", "PreCompact", "SessionStart", "SessionEnd"}
     for groups in hooks.values():
         [group] = groups
         [h] = group["hooks"]
-        assert h["type"] == "command" and h["timeout"] == 30
+        assert h["type"] == "command" and 5 < h["timeout"] <= 30
         assert h["command"] == '"${CLAUDE_PLUGIN_ROOT}"/hooks/run-hook.sh'
     assert os.access(ROOT / "hooks" / "run-hook.sh", os.X_OK)
     assert os.access(ROOT / "bin" / "trail", os.X_OK)

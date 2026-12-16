@@ -22,15 +22,15 @@ Commands:
                               FILE's text (- for stdin), so a section can be compressed alone
     init [--agent A ...]      write .trail.toml and the trail's folders; with --agent, the
                               files that make an agent follow the trail (claude, codex,
-                              cursor, agents: a generic AGENTS.md block)
+                              cursor, gemini, antigravity, agents: a generic AGENTS.md block)
     remind [--pr N ...] [--days D] [--json] [--strict]
                               what the trail is missing now: the given merged pull requests
                               (or those merged in the last D days, default 14) with no
                               event on any branch, and the tags with no snapshot
     is-trail-only RANGE       exit 0 when RANGE (A..B, or one commit: its change from its
                               first parent) changes only trail paths, 1 when it changes others
-    hook --agent A            a coding agent's session hook (claude, codex, cursor); reads
-                              the hook's JSON on stdin, always exits 0
+    hook --agent A            a coding agent's session/tool hook (claude, codex, cursor,
+                              gemini, antigravity); reads JSON on stdin, always exits 0
 
 Settings come from .trail.toml at the repository root (`trail init` writes one).
 Standard library only; git is the only outside program.
@@ -51,8 +51,7 @@ from .core import TrailError
 
 
 def _cfg(a: argparse.Namespace) -> Config:
-    root = Path(a.root).resolve() if a.root else config_mod.find_root()
-    return config_mod.load(root)
+    return config_mod.load(config_mod.resolve_root(a.root))
 
 
 def cmd_init(cfg: Config, force: bool, agents: list[str]) -> int:
@@ -113,47 +112,49 @@ def cmd_section(cfg: Config, path: str, name: str, new: str | None) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="trail", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(
+        prog="trail", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False
+    )
     ap.add_argument("--version", action="version", version=f"agent-trail {__version__}")
     ap.add_argument("--root", help="the repository root (default: the nearest folder with a .trail.toml, else git's top level)")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    c = sub.add_parser("check", help="validate every event and snapshot")
+    c = sub.add_parser("check", help="validate every event and snapshot", allow_abbrev=False)
     c.add_argument("--no-git", action="store_true", help="skip the checks that need tags and history")
-    m = sub.add_parser("missing", help="merged pull requests with no event")
+    m = sub.add_parser("missing", help="merged pull requests with no event", allow_abbrev=False)
     m.add_argument("--ref", default="HEAD")
     m.add_argument("--pr", type=int, help="exit 1 when this pull request is missing its event")
-    i = sub.add_parser("index", help="print the Index table")
+    i = sub.add_parser("index", help="print the Index table", allow_abbrev=False)
     i.add_argument("--ref", default=None)
-    s = sub.add_parser("skeleton", help="print a new snapshot to finish")
+    s = sub.add_parser("skeleton", help="print a new snapshot to finish", allow_abbrev=False)
     s.add_argument("--tag", required=True)
-    sub.add_parser("unsnapshotted", help="tags with no snapshot yet")
-    q = sub.add_parser("recall", help="the lessons that bear on a topic, best first")
+    sub.add_parser("unsnapshotted", help="tags with no snapshot yet", allow_abbrev=False)
+    q = sub.add_parser("recall", help="the lessons that bear on a topic, best first", allow_abbrev=False)
     q.add_argument("query", nargs="*", help="a few words about the task")
     q.add_argument("--limit", type=int, default=12)
     q.add_argument("--all", action="store_true", help="search every event, not only those since the snapshot")
-    d = sub.add_parser("dupes", help="a snapshot's items that say nearly the same thing")
+    d = sub.add_parser("dupes", help="a snapshot's items that say nearly the same thing", allow_abbrev=False)
     d.add_argument("path", nargs="?", help="the snapshot (default: the current one)")
     d.add_argument("--threshold", type=float, default=0.2, help="the share of words two items must have in common (0 to 1)")
-    z = sub.add_parser("size", help="a snapshot's lesson sizes against snapshots.budget")
+    z = sub.add_parser("size", help="a snapshot's lesson sizes against snapshots.budget", allow_abbrev=False)
     z.add_argument("path", nargs="?", help="the snapshot (default: the current one)")
-    x = sub.add_parser("section", help="print or replace one section of a snapshot")
+    x = sub.add_parser("section", help="print or replace one section of a snapshot", allow_abbrev=False)
     x.add_argument("path")
     x.add_argument("name", help='the section, e.g. "What we learned"')
     x.add_argument("--set", dest="new", metavar="FILE", help="replace its body with FILE's text (- for stdin)")
-    n = sub.add_parser("init", help="write .trail.toml, the folders, and an agent's files")
+    n = sub.add_parser("init", help="write .trail.toml, the folders, and an agent's files", allow_abbrev=False)
     n.add_argument("--force", action="store_true", help="overwrite .trail.toml")
     n.add_argument("--agent", action="append", default=[], choices=integrations.AGENTS, help="repeatable")
-    r = sub.add_parser("remind", help="merged pull requests with no event, tags with no snapshot")
+    r = sub.add_parser("remind", help="merged pull requests with no event, tags with no snapshot", allow_abbrev=False)
     r.add_argument("--pr", type=int, action="append", default=[], help="a pull request this session merged (repeatable)")
     r.add_argument("--days", type=int, default=14, help="without --pr: those merged in the last D days")
     r.add_argument("--no-tags", action="store_true", help="leave out the tags with no snapshot")
     r.add_argument("--no-fetch", action="store_true", help="don't fetch the main branch and tags first")
     r.add_argument("--json", action="store_true")
     r.add_argument("--strict", action="store_true", help="exit 1 when anything is missing")
-    t = sub.add_parser("is-trail-only", help="exit 0 when a range changes only the trail")
+    t = sub.add_parser("is-trail-only", help="exit 0 when a range changes only the trail", allow_abbrev=False)
     t.add_argument("range")
     t.add_argument("--quiet", "-q", action="store_true")
-    h = sub.add_parser("hook", help="a coding agent's session hook")
+    h = sub.add_parser("hook", help="a coding agent's session hook", allow_abbrev=False)
     h.add_argument("--agent", default="claude", choices=hook.AGENTS)
     a = ap.parse_args(argv)
     if a.cmd == "hook":

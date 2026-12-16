@@ -96,6 +96,43 @@ def test_unsnapshotted(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert capsys.readouterr().out.split() == ["v0.4.1", "v0.4.2"]
 
 
+def test_unsnapshotted_respects_snapshots_after_tag(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    for n, tag in [(700, "v0.1.0"), (701, "v0.1.64"), (702, "v0.1.65")]:
+        merge_pr(repo, n, {f"{n}.txt": "x"})
+        g(repo, "tag", tag)
+    # Without after_tag, the newest pre-trail tag is still demanded.
+    assert main(["--root", str(repo), "unsnapshotted"]) == 0
+    assert capsys.readouterr().out.split() == ["v0.1.65"]
+    # With snapshots.after_tag set to the last pre-trail tag, old tags are ignored.
+    write(repo, ".trail.toml", (repo / ".trail.toml").read_text() + '\n[snapshots]\nafter_tag = "v0.1.65"\n')
+    assert main(["--root", str(repo), "unsnapshotted"]) == 0
+    assert capsys.readouterr().out.split() == []
+    # New tags after after_tag are listed oldest first, even before any snapshot exists.
+    merge_pr(repo, 703, {"703.txt": "x"})
+    g(repo, "tag", "v0.1.66")
+    merge_pr(repo, 704, {"704.txt": "x"})
+    g(repo, "tag", "v0.1.67")
+    assert main(["--root", str(repo), "unsnapshotted"]) == 0
+    assert capsys.readouterr().out.split() == ["v0.1.66", "v0.1.67"]
+    write(repo, "docs/trail/snapshots/v0.1.66.md", "x")
+    assert main(["--root", str(repo), "unsnapshotted"]) == 0
+    assert capsys.readouterr().out.split() == ["v0.1.67"]
+    write(repo, "docs/trail/snapshots/v0.1.67.md", "x")
+    assert main(["--root", str(repo), "unsnapshotted"]) == 0
+    assert capsys.readouterr().out.split() == []
+
+
+def test_unsnapshotted_with_after_tag_does_not_hide_skipped_release(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Regression: with after_tag v0.1.9, tags .10 and .11, and only a .11 snapshot, .10 must still be reported."""
+    for n, tag in [(700, "v0.1.9"), (701, "v0.1.10"), (702, "v0.1.11")]:
+        merge_pr(repo, n, {f"{n}.txt": "x"})
+        g(repo, "tag", tag)
+    write(repo, ".trail.toml", (repo / ".trail.toml").read_text() + '\n[snapshots]\nafter_tag = "v0.1.9"\n')
+    write(repo, "docs/trail/snapshots/v0.1.11.md", "x")
+    assert main(["--root", str(repo), "unsnapshotted"]) == 0
+    assert capsys.readouterr().out.split() == ["v0.1.10"]
+
+
 def test_the_module_runs_from_a_subfolder(repo: Path) -> None:
     write(repo, "docs/trail/events/0700-a.md", GOOD)
     (repo / "deep" / "er").mkdir(parents=True)
@@ -118,3 +155,11 @@ def test_the_hook_command_reads_stdin_and_exits_0(repo: Path) -> None:
 def test_the_bin_wrapper_runs(repo: Path) -> None:
     r = subprocess.run([str(ROOT / "bin" / "trail"), "--root", str(repo), "check"], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
+
+
+def test_cli_disables_argparse_option_abbreviations(repo: Path) -> None:
+    """Regression (round 3 scope B): `--se` must not abbreviate to `--set` on `trail section`."""
+    write(repo, "docs/trail/current.md", "---\nschema: 1\n---\n\n## Open\n\n- x\n")
+    with pytest.raises(SystemExit) as e:
+        main(["--root", str(repo), "section", "docs/trail/current.md", "Open", "--se", "nope.md"])
+    assert e.value.code == 2
